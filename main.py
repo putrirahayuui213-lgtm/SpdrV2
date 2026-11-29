@@ -1,10 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
-import hmac
 import json
 import os
 import re
+import threading
 import time
 from flask import Flask, jsonify, request
 import requests
@@ -14,10 +14,12 @@ app = Flask(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 TARGET_GROUPS_RAW = os.getenv("TARGET_GROUPS", "-1005842100073").strip()
-IVAS_WEBHOOK_SECRET = os.getenv("IVAS_WEBHOOK_SECRET", "").strip()
+IVAS_API_KEY = os.getenv("IVAS_API_KEY", "").strip()
+IVAS_API_BASE = os.getenv("IVAS_API_BASE", "https://www.ivasms.com/api/v1").rstrip("/")
+POLL_INTERVAL = max(6.0, float(os.getenv("POLL_INTERVAL", "7")))
+POLL_PER_PAGE = min(200, max(10, int(os.getenv("POLL_PER_PAGE", "100"))))
 PORT = int(os.getenv("PORT", "8080"))
 
-VERIFY_SIGNATURE = False
 WIB = timezone(timedelta(hours=7))
 
 COUNTRY_INFO = {
@@ -38,6 +40,7 @@ COUNTRY_INFO = {
     "254": ("🇰🇪", "Kenya", "KE"),
     "255": ("🇹🇿", "Tanzania", "TZ"),
     "256": ("🇺🇬", "Uganda", "UG"),
+    "258": ("🇲🇿", "Mozambique", "MZ"),
     "260": ("🇿🇲", "Zambia", "ZM"),
     "263": ("🇿🇼", "Zimbabwe", "ZW"),
     "593": ("🇪🇨", "Ecuador", "EC"),
@@ -86,15 +89,24 @@ _tg_session.mount(
     HTTPAdapter(pool_connections=12, pool_maxsize=24, max_retries=0),
 )
 
-# Worker background biar webhook langsung balas 200 OK tanpa nunggu Telegram
+_api_session = requests.Session()
+_api_session.mount(
+    "https://",
+    HTTPAdapter(pool_connections=4, pool_maxsize=8, max_retries=0),
+)
+
 _bg_executor = ThreadPoolExecutor(max_workers=12)
+_seen_lock = threading.Lock()
+_seen_messages = {}
+_poller_started = False
+_poller_guard = threading.Lock()
 
 
 def _now_wib() -> str:
     return datetime.now(WIB).strftime("%H:%M:%S")
 
 
-def _log(tag: str, msg: str, color: str = ""):
+def _log(tag: str, msg: str):
     print(f"[{_now_wib()}][{tag}] {msg}", flush=True)
 
 
@@ -111,53 +123,13 @@ def list_groups():
     return groups
 
 
-def verify_signature(raw_body: bytes, headers) -> bool:
-    if not VERIFY_SIGNATURE or not IVAS_WEBHOOK_SECRET:
-        return True
-
-    sig = (
-        headers.get("X-IVAS-Signature")
-        or headers.get("X-Ivas-Signature")
-        or headers.get("X-Signature-256")
-        or headers.get("X-Signature")
-        or ""
-    ).strip()
-
-    if not sig:
-        return False
-
-    if sig.startswith("sha256="):
-        sig = sig.split("=", 1)[1].strip()
-
-    expected_hex = hmac.new(
-        IVAS_WEBHOOK_SECRET.encode("utf-8"),
-        raw_body,
-        hashlib.sha256,
-    ).hexdigest()
-
-    return hmac.compare_digest(expected_hex.lower(), sig.lower())
-
-
-def find_first_value(obj, keys):
-    if isinstance(obj, dict):
-        for k in keys:
-            if k in obj and obj[k] not in (None, ""):
-                return str(obj[k]).strip()
-        for v in obj.values():
-            found = find_first_value(v, keys)
-            if found:
-                return found
-    elif isinstance(obj, list):
-        for item in obj:
-            found = find_first_value(item, keys)
-            if found:
-                return found
-    return None
-
-
 def extract_otp(text: str) -> str:
     if not text:
         return "-"
+
+    match_g = re.search(r"\bG-(\d{4,8})\b", text, re.IGNORECASE)
+    if match_g:
+        return match_g.group(1)
 
     match_dash = re.search(r"\b(\d{3}-\d{3})\b", text)
     if match_dash:
@@ -199,6 +171,11 @@ def detect_app_meta(sms_text: str, sender: str = ""):
         if raw_tag:
             return "📱", raw_tag
 
+    if sender:
+        clean_sender = re.sub(r"[^A-Za-z0-9]", "", sender).upper()[:6]
+        if clean_sender:
+            return "📩", clean_sender
+
     return "📩", "SMS"
 
 
@@ -230,6 +207,10 @@ def build_otp_message(
 
 
 def _tg_post(chat_id, text, reply_markup=None, retries=2):
+    if not BOT_TOKEN:
+        _log("TG-ERR", "BOT_TOKEN kosong")
+        return False
+
     payload = {
         "chat_id": chat_id,
         "text": text,
@@ -238,6 +219,7 @@ def _tg_post(chat_id, text, reply_markup=None, retries=2):
     }
     if reply_markup:
         payload["reply_markup"] = reply_markup
+
     for attempt in range(retries):
         try:
             r = _tg_session.post(
@@ -272,16 +254,16 @@ def tg_send_otp(otp: str, msg_text: str):
                     "copy_text": {
                         "text": otp
                     },
-                    "style": "primary"
+                    "style": "primary",
                 }
             ],
             [
                 {
                     "text": "📁 All Files",
                     "url": "https://t.me/matchaappp",
-                    "style": "success"
+                    "style": "success",
                 }
-            ]
+            ],
         ]
     }
 
@@ -296,71 +278,155 @@ def tg_send_otp(otp: str, msg_text: str):
             _bg_executor.submit(_tg_post, cid, msg_text, kb)
 
 
+def _message_fingerprint(m: dict) -> str:
+    raw = (
+        f"{m.get('received_at', '')}|"
+        f"{m.get('number', '')}|"
+        f"{m.get('source', '')}|"
+        f"{m.get('message', '')}"
+    )
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+def _mark_and_check_seen(fp: str, now_ts: float) -> bool:
+    """Return True kalau sudah pernah diproses, False kalau baru."""
+    with _seen_lock:
+        if fp in _seen_messages:
+            return True
+        _seen_messages[fp] = now_ts
+        cutoff = now_ts - (2 * 86400)
+        if len(_seen_messages) > 5000:
+            stale = [k for k, ts in _seen_messages.items() if ts < cutoff]
+            for k in stale:
+                del _seen_messages[k]
+        return False
+
+
+def _fetch_messages_once():
+    if not IVAS_API_KEY:
+        _log("API-WARN", "IVAS_API_KEY belum di-set di environment variables")
+        return []
+
+    start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+    url = f"{IVAS_API_BASE}/messages"
+    headers = {
+        "Authorization": f"Bearer {IVAS_API_KEY}",
+        "Accept": "application/json",
+    }
+    params = {
+        "per_page": POLL_PER_PAGE,
+        "start_date": start_date,
+    }
+
+    r = _api_session.get(url, headers=headers, params=params, timeout=15)
+
+    if r.status_code == 429:
+        retry_after = 10.0
+        try:
+            body = r.json()
+            retry_after = float(
+                body.get("retry_after")
+                or body.get("error", {}).get("retry_after")
+                or r.headers.get("Retry-After")
+                or 10.0
+            )
+        except Exception:
+            pass
+        _log("API-429", f"Rate limit hit, sleep {retry_after:.1f}s")
+        time.sleep(min(max(retry_after, 5.0), 60.0))
+        return []
+
+    r.raise_for_status()
+    payload = r.json()
+    if not isinstance(payload, dict) or not payload.get("success"):
+        _log("API-ERR", f"Unexpected response: {str(payload)[:200]}")
+        return []
+
+    data = payload.get("data")
+    return data if isinstance(data, list) else []
+
+
+def _poll_loop(seed_existing: bool = True):
+    _log("POLL", f"Started API poller (interval={POLL_INTERVAL}s, per_page={POLL_PER_PAGE})")
+    first_run = seed_existing
+
+    while True:
+        sleep_for = POLL_INTERVAL
+        t0 = time.monotonic()
+        try:
+            items = _fetch_messages_once()
+            now_ts = time.time()
+
+            if first_run:
+                # Tandai pesan lama saat start biar gak spam OTP lama ke grup
+                seeded = 0
+                for m in items:
+                    if isinstance(m, dict):
+                        fp = _message_fingerprint(m)
+                        if not _mark_and_check_seen(fp, now_ts):
+                            seeded += 1
+                _log("POLL", f"Seeded {seeded} existing messages on startup")
+                first_run = False
+            else:
+                new_count = 0
+                for m in reversed(items):
+                    if not isinstance(m, dict):
+                        continue
+                    fp = _message_fingerprint(m)
+                    if _mark_and_check_seen(fp, now_ts):
+                        continue
+
+                    new_count += 1
+                    sender = str(m.get("source") or "-").strip()
+                    recipient = str(m.get("number") or "-").strip()
+                    sms_text = str(m.get("message") or "").strip()
+
+                    otp = extract_otp(sms_text)
+                    flag, country, region_code = detect_country_meta(recipient)
+                    _log("OTP-IN", f"num={recipient} code={region_code} otp={otp}")
+
+                    msg_text = build_otp_message(
+                        otp=otp,
+                        svc={"sender": sender},
+                        flag=flag,
+                        country=country,
+                        region_code=region_code,
+                        masked_num=recipient,
+                        sms_text=sms_text,
+                    )
+                    _bg_executor.submit(tg_send_otp, otp, msg_text)
+
+                if new_count:
+                    _log("POLL", f"Dispatched {new_count} new message(s)")
+
+        except Exception as e:
+            _log("POLL-ERR", f"{e}")
+            sleep_for = max(POLL_INTERVAL, 8.0)
+
+        elapsed = time.monotonic() - t0
+        remaining = max(0.5, sleep_for - elapsed)
+        time.sleep(remaining)
+
+
+def ensure_poller_started():
+    global _poller_started
+    with _poller_guard:
+        if not _poller_started:
+            t = threading.Thread(target=_poll_loop, kwargs={"seed_existing": True}, daemon=True)
+            t.start()
+            _poller_started = True
+
+
+ensure_poller_started()
+
+
 @app.route("/", methods=["GET"])
 def index():
-    return jsonify({"status": "ok", "service": "SpdrV2"}), 200
-
-
-@app.route("/webhook/ivas", methods=["POST"])
-def webhook_ivas():
-    raw_body = request.get_data() or b""
-
-    if not verify_signature(raw_body, request.headers):
-        _log("AUTH-ERR", "Invalid signature")
-        return jsonify({"error": "invalid signature", "ok": False}), 401
-
-    if request.is_json:
-        payload = request.get_json(silent=True) or {}
-    elif request.form:
-        payload = request.form.to_dict()
-    else:
-        raw_text = raw_body.decode("utf-8", errors="replace").strip()
-        try:
-            payload = json.loads(raw_text) if raw_text else {}
-        except Exception:
-            payload = raw_text
-
-    if isinstance(payload, dict):
-        sender = (
-            find_first_value(payload, ["from", "sender", "cli", "originator", "source"])
-            or "-"
-        )
-        recipient = (
-            find_first_value(
-                payload,
-                ["to", "recipient", "did", "number", "phone", "msisdn", "destination"],
-            )
-            or sender
-        )
-        sms_text = (
-            find_first_value(
-                payload,
-                ["message", "text", "body", "sms", "content", "otp"],
-            )
-            or ""
-        )
-    else:
-        sender = "-"
-        recipient = "-"
-        sms_text = str(payload)
-
-    otp = extract_otp(sms_text)
-    flag, country, region_code = detect_country_meta(recipient)
-    _log("OTP-IN", f"num={recipient} code={region_code} otp={otp}")
-
-    msg_text = build_otp_message(
-        otp=otp,
-        svc={"sender": sender},
-        flag=flag,
-        country=country,
-        region_code=region_code,
-        masked_num=recipient,
-        sms_text=sms_text,
-    )
-
-    _bg_executor.submit(tg_send_otp, otp, msg_text)
-    return jsonify({"ok": True, "otp": otp}), 200
+    ensure_poller_started()
+    return jsonify({"status": "ok", "service": "SpdrV2", "mode": "api_polling"}), 200
 
 
 if __name__ == "__main__":
+    ensure_poller_started()
     app.run(host="0.0.0.0", port=PORT, debug=False)
+        
