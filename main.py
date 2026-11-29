@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -17,6 +18,7 @@ IVAS_WEBHOOK_SECRET = os.getenv("IVAS_WEBHOOK_SECRET", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
 
 VERIFY_SIGNATURE = False
+WIB = timezone(timedelta(hours=7))
 
 COUNTRY_INFO = {
     "212": ("🇲🇦", "Morocco", "MA"),
@@ -81,15 +83,19 @@ APP_INFO = [
 _tg_session = requests.Session()
 _tg_session.mount(
     "https://",
-    HTTPAdapter(pool_connections=8, pool_maxsize=16, max_retries=0),
+    HTTPAdapter(pool_connections=12, pool_maxsize=24, max_retries=0),
 )
 
 # Worker background biar webhook langsung balas 200 OK tanpa nunggu Telegram
-_bg_executor = ThreadPoolExecutor(max_workers=8)
+_bg_executor = ThreadPoolExecutor(max_workers=12)
+
+
+def _now_wib() -> str:
+    return datetime.now(WIB).strftime("%H:%M:%S")
 
 
 def _log(tag: str, msg: str, color: str = ""):
-    print(f"[{tag}] {msg}", flush=True)
+    print(f"[{_now_wib()}][{tag}] {msg}", flush=True)
 
 
 def list_groups():
@@ -223,7 +229,7 @@ def build_otp_message(
     )
 
 
-def _tg_post(chat_id, text, reply_markup=None, retries=3):
+def _tg_post(chat_id, text, reply_markup=None, retries=2):
     payload = {
         "chat_id": chat_id,
         "text": text,
@@ -237,14 +243,15 @@ def _tg_post(chat_id, text, reply_markup=None, retries=3):
             r = _tg_session.post(
                 f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
                 json=payload,
-                timeout=8,
+                timeout=6,
             )
             data = r.json()
             if data.get("ok"):
                 return True
             if r.status_code == 429:
-                wait = data.get("parameters", {}).get("retry_after", 3)
-                time.sleep(wait + 0.5)
+                wait = min(float(data.get("parameters", {}).get("retry_after", 1.5)), 2.0)
+                _log("TG-429", f"chat {chat_id} sleep {wait:.1f}s")
+                time.sleep(wait)
                 continue
             _log("TG-ERR", f"chat {chat_id}: {data.get('description', '?')}")
             return False
@@ -252,7 +259,7 @@ def _tg_post(chat_id, text, reply_markup=None, retries=3):
             if attempt == retries - 1:
                 _log("TG-ERR", f"chat {chat_id}: {e}")
             else:
-                time.sleep(1.0 * (attempt + 1))
+                time.sleep(0.5)
     return False
 
 
@@ -278,8 +285,15 @@ def tg_send_otp(otp: str, msg_text: str):
         ]
     }
 
-    for cid in list_groups():
-        _tg_post(cid, msg_text, reply_markup=kb)
+    targets = list_groups()
+    if not targets:
+        return
+
+    if len(targets) == 1:
+        _tg_post(targets[0], msg_text, reply_markup=kb)
+    else:
+        for cid in targets:
+            _bg_executor.submit(_tg_post, cid, msg_text, kb)
 
 
 @app.route("/", methods=["GET"])
@@ -332,6 +346,8 @@ def webhook_ivas():
 
     otp = extract_otp(sms_text)
     flag, country, region_code = detect_country_meta(recipient)
+    _log("OTP-IN", f"num={recipient} code={region_code} otp={otp}")
+
     msg_text = build_otp_message(
         otp=otp,
         svc={"sender": sender},
@@ -342,11 +358,9 @@ def webhook_ivas():
         sms_text=sms_text,
     )
 
-    # Lempar ke background biar IVAS langsung dapat 200 OK instan
     _bg_executor.submit(tg_send_otp, otp, msg_text)
     return jsonify({"ok": True, "otp": otp}), 200
 
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=PORT, debug=False)
-    
