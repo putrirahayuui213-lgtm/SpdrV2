@@ -571,7 +571,7 @@ def _assign_fresh_batch(user_id: int, region_code: str, nums: list, rotate: bool
                 "region": region_code,
                 "active_number": "",
                 "batch": [],
-                "all_green": False,
+                "green_nums": set(),
                 "seen_by_user": set(),
             },
         )
@@ -596,7 +596,7 @@ def _assign_fresh_batch(user_id: int, region_code: str, nums: list, rotate: bool
             _number_watchers.setdefault(n, set()).add(user_id)
 
         sess["batch"] = chosen
-        sess["all_green"] = False
+        sess["green_nums"] = set()
         sess["active_number"] = chosen[0] if chosen else ""
         return chosen
 
@@ -650,34 +650,24 @@ def _numbers_view(user_id: int, region_code: str, force_refresh: bool = False, r
                 "region": region_code,
                 "active_number": picked[0],
                 "batch": picked,
-                "all_green": False,
+                "green_nums": set(),
                 "seen_by_user": set(),
             },
         )
-        all_green = bool(sess.get("all_green", False))
-        active = sess.get("active_number", "")
-        if active not in picked:
-            active = picked[0]
-            sess["active_number"] = active
+        green_nums = set(sess.get("green_nums") or set())
 
     text = _t(user_id, "assigned_header", flag=meta["flag"], country=meta["country"])
 
     kb_rows = []
     for n in picked:
-        is_green = all_green or (n == active)
+        is_green = n in green_nums
         mark = "🟢 " if is_green else "📋 "
         btn_style = "success" if is_green else "primary"
         kb_rows.append([{"text": f"{mark}+{n}", "callback_data": f"pick:{region_code}:{n}", "style": btn_style}])
 
     all_nums_text = "\n".join(f"+{n}" for n in picked)
-    kb_rows.append([
-        {
-            "text": _t(user_id, "copy_all"),
-            "copy_text": {"text": all_nums_text},
-            "callback_data": f"copyall:{region_code}",
-            "style": "primary",
-        }
-    ])
+    kb_rows.append([{"text": _t(user_id, "copy_all"), "copy_text": {"text": all_nums_text}, "style": "primary"}])
+    kb_rows.append([{"text": "🟢 Pantau Semua", "callback_data": f"watchall:{region_code}", "style": "success"}])
     kb_rows.append([{"text": _t(user_id, "change_num"), "callback_data": f"chgnum:{region_code}", "style": "success"}])
     kb_rows.append([{"text": _t(user_id, "change_country"), "callback_data": "home", "style": "danger"}])
     if OTP_GROUP_URL:
@@ -686,10 +676,10 @@ def _numbers_view(user_id: int, region_code: str, force_refresh: bool = False, r
     return text, {"inline_keyboard": kb_rows}
 
 
-def _handle_command_start(chat_id: int, user_id: int, edit_msg_id=None, bypass_join_cache: bool = False, force_send: bool = False):
+def _handle_command_start(chat_id: int, user_id: int, edit_msg_id=None, bypass_join_cache: bool = False):
     ok, lock_text, lock_kb = _check_force_join(user_id, bypass_cache=bypass_join_cache)
     if not ok:
-        send_tg_message(chat_id, lock_text, reply_markup=lock_kb, edit_message_id=None if force_send else edit_msg_id)
+        send_tg_message(chat_id, lock_text, reply_markup=lock_kb, edit_message_id=edit_msg_id)
         return
 
     by_region = _fetch_numbers_catalog(force=False)
@@ -698,7 +688,7 @@ def _handle_command_start(chat_id: int, user_id: int, edit_msg_id=None, bypass_j
     markup = _main_menu_markup(user_id, by_region)
     if OTP_GROUP_URL:
         markup["inline_keyboard"].append([{"text": _t(user_id, "otp_group"), "url": OTP_GROUP_URL, "style": "primary"}])
-    send_tg_message(chat_id, text, reply_markup=markup, edit_message_id=None if force_send else edit_msg_id)
+    send_tg_message(chat_id, text, reply_markup=markup, edit_message_id=edit_msg_id)
 
 
 def _handle_callback(cb: dict):
@@ -711,6 +701,7 @@ def _handle_callback(cb: dict):
     chat_id = int(chat.get("id") or user_id)
     msg_id = msg.get("message_id")
     data = str(cb.get("data") or "")
+    _log("CB", f"uid={user_id} data={data}")
 
     if data == "check_join":
         answer_callback(cb_id)
@@ -729,8 +720,12 @@ def _handle_callback(cb: dict):
 
     answer_callback(cb_id)
 
-    if data in ("home", "refresh_reg"):
-        _handle_command_start(chat_id, user_id, edit_message_id=msg_id, force_send=(data == "home"))
+    if data == "home":
+        _handle_command_start(chat_id, user_id, edit_msg_id=None)
+        return
+
+    if data == "refresh_reg":
+        _handle_command_start(chat_id, user_id, edit_message_id=msg_id)
         return
 
     if data.startswith("reg:"):
@@ -739,7 +734,7 @@ def _handle_callback(cb: dict):
         send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
         return
 
-    if data.startswith("copyall:"):
+    if data.startswith("watchall:"):
         region_code = data.split(":", 1)[1]
         with _state_lock:
             sess = _user_sessions.setdefault(
@@ -748,14 +743,14 @@ def _handle_callback(cb: dict):
                     "region": region_code,
                     "active_number": "",
                     "batch": [],
-                    "all_green": True,
+                    "green_nums": set(),
                     "seen_by_user": set(),
                 },
             )
-            sess["all_green"] = True
-            for n in (sess.get("batch") or []):
-                if n and n not in _used_numbers:
-                    _number_watchers.setdefault(n, set()).add(user_id)
+            batch_list = [n for n in (sess.get("batch") or []) if n and n not in _used_numbers]
+            sess["green_nums"] = set(batch_list)
+            for n in batch_list:
+                _number_watchers.setdefault(n, set()).add(user_id)
         text, kb = _numbers_view(user_id, region_code or sess.get("region", ""))
         send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
         return
@@ -777,17 +772,18 @@ def _handle_callback(cb: dict):
                     "region": region_code,
                     "active_number": chosen,
                     "batch": [],
-                    "all_green": False,
+                    "green_nums": set(),
                     "seen_by_user": set(),
                 },
             )
-            sess["all_green"] = False
             sess["active_number"] = chosen
+            green_nums = sess.setdefault("green_nums", set())
             if chosen:
+                green_nums.add(chosen)
                 _number_watchers.setdefault(chosen, set()).add(user_id)
-        answer_callback(cb_id, _t(user_id, "picked_toast", num=chosen))
+        text, kb = _numbers_view(user_id, region_code or sess.get("region", ""))
+        send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
         return
-                                               
 
 def _process_update(upd: dict):
     if "callback_query" in upd:
