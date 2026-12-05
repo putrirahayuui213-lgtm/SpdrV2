@@ -29,6 +29,7 @@ NUMBERS_PER_PAGE = min(200, max(20, int(os.getenv("NUMBERS_PER_PAGE", "200"))))
 NUMBERS_MAX_PAGES = max(1, min(10, int(os.getenv("NUMBERS_MAX_PAGES", "5"))))
 NUMBERS_SHOWN = max(3, min(10, int(os.getenv("NUMBERS_SHOWN", "6"))))
 OTP_BURN_AFTER = max(1, int(os.getenv("OTP_BURN_AFTER", "2")))
+JOIN_CACHE_TTL = 10.0
 PORT = int(os.getenv("PORT", "8080"))
 
 WIB = timezone(timedelta(hours=7))
@@ -105,10 +106,12 @@ _bg_executor = ThreadPoolExecutor(max_workers=16)
 _state_lock = threading.Lock()
 _seen_messages = {}
 _numbers_cache = {"ts": 0.0, "by_region": {}}
+_join_cache = {}
 _user_sessions = {}
 _number_watchers = {}
 _otp_hit_count = {}
 _used_numbers = set()
+_global_alloc_cursor = 0
 _poller_started = False
 _poller_guard = threading.Lock()
 _tg_offset = 0
@@ -131,7 +134,7 @@ def _parse_chat_target(raw: str):
     if not val:
         return None
     if val.startswith("https://t.me/") or val.startswith("http://t.me/"):
-        slug = val.split("t.me/", 1)[1].strip("/")
+        slug = val.split("t.me/", 1)[1].split("?", 1)[0].strip("/")
         if slug and not slug.startswith("+") and not slug.startswith("joinchat"):
             return f"@{slug}"
         return None
@@ -155,18 +158,15 @@ def list_groups():
 
 
 def _required_group_chat():
-    parsed = _parse_chat_target(REQUIRED_GROUP_ID_RAW)
-    if parsed is not None:
-        return parsed
-    groups = list_groups()
-    return groups[0] if groups else None
+    if REQUIRED_GROUP_ID_RAW:
+        return _parse_chat_target(REQUIRED_GROUP_ID_RAW)
+    return None
 
 
 def _required_channel_chat():
-    parsed = _parse_chat_target(REQUIRED_CHANNEL_ID_RAW)
-    if parsed is not None:
-        return parsed
-    return _parse_chat_target(REQUIRED_CHANNEL_URL)
+    if REQUIRED_CHANNEL_ID_RAW:
+        return _parse_chat_target(REQUIRED_CHANNEL_ID_RAW)
+    return None
 
 
 def extract_otp(text: str) -> str:
@@ -306,7 +306,7 @@ def _is_member_of_chat(chat_target, user_id: int) -> bool:
         return True
     res = _tg_call("getChatMember", {"chat_id": chat_target, "user_id": int(user_id)}, timeout=6)
     if not isinstance(res, dict):
-        return False
+        return True
     status = str(res.get("status") or "").lower()
     if status in ("creator", "administrator", "member"):
         return True
@@ -315,18 +315,32 @@ def _is_member_of_chat(chat_target, user_id: int) -> bool:
     return False
 
 
-def _check_force_join(user_id: int):
+def _check_force_join(user_id: int, bypass_cache: bool = False):
     grp_chat = _required_group_chat()
     chn_chat = _required_channel_chat()
+    if not grp_chat and not chn_chat:
+        return True, "", None
+
+    now = time.monotonic()
+    if not bypass_cache:
+        with _state_lock:
+            cached = _join_cache.get(user_id)
+            if cached and (now - cached[0]) < JOIN_CACHE_TTL and cached[1] is True:
+                return True, "", None
+
     missing_group = bool(grp_chat) and not _is_member_of_chat(grp_chat, user_id)
     missing_channel = bool(chn_chat) and not _is_member_of_chat(chn_chat, user_id)
 
-    if not missing_group and not missing_channel:
+    ok = (not missing_group) and (not missing_channel)
+    with _state_lock:
+        _join_cache[user_id] = (now, ok)
+
+    if ok:
         return True, "", None
 
     lines = [
         "🔒 <b>Akses Terkunci</b>\n",
-        "Untuk menggunakan bot dan mengambil nomor, wajib join dulu:",
+        "Join grup & channel dulu untuk pakai bot:",
     ]
     rows = []
     if missing_group:
@@ -371,8 +385,8 @@ def _record_otp_and_burn_if_needed(recipient: str) -> bool:
             for sess in _user_sessions.values():
                 if sess.get("active_number") == clean_num:
                     sess["active_number"] = ""
-                if clean_num in (sess.get("watched_batch") or []):
-                    sess["watched_batch"] = [x for x in sess["watched_batch"] if x != clean_num]
+                if clean_num in (sess.get("batch") or []):
+                    sess["batch"] = [x for x in sess["batch"] if x != clean_num]
     if burned_now:
         _log("BURN", f"Removed +{clean_num} after {hits} OTP(s)")
     return burned_now
@@ -443,6 +457,43 @@ def _fetch_numbers_catalog(force: bool = False) -> dict:
             summary = ", ".join(f"{k}={len(v['numbers'])}" for k, v in sorted(by_region.items()))
             _log("CAT", f"Loaded {len(collected)} rows -> {summary}")
         return _filter_catalog_locked(_numbers_cache["by_region"])
+def _assign_fresh_batch(user_id: int, region_code: str, nums: list, rotate: bool = False):
+    global _global_alloc_cursor
+    avail = [n for n in nums if n not in _used_numbers]
+    if not avail:
+        return []
+
+    with _state_lock:
+        sess = _user_sessions.setdefault(
+            user_id,
+            {"region": region_code, "active_number": "", "batch": [], "seen_by_user": set()},
+        )
+        sess["region"] = region_code
+        seen = sess.setdefault("seen_by_user", set())
+
+        if not rotate:
+            current_batch = [n for n in (sess.get("batch") or []) if n not in _used_numbers and n in avail]
+            if current_batch:
+                return current_batch
+
+        fresh_pool = [n for n in avail if n not in seen]
+        source_pool = fresh_pool if fresh_pool else avail
+
+        start_idx = _global_alloc_cursor % len(source_pool)
+        take = min(NUMBERS_SHOWN, len(source_pool))
+        chosen = [source_pool[(start_idx + i) % len(source_pool)] for i in range(take)]
+        _global_alloc_cursor = (_global_alloc_cursor + take) % max(1, len(source_pool))
+
+        for n in chosen:
+            seen.add(n)
+            _number_watchers.setdefault(n, set()).add(user_id)
+
+        sess["batch"] = chosen
+        if sess.get("active_number") not in chosen:
+            sess["active_number"] = chosen[0] if chosen else ""
+        return chosen
+
+
 def _main_menu_markup(by_region: dict) -> dict:
     rows = []
     current_row = []
@@ -462,75 +513,53 @@ def _main_menu_markup(by_region: dict) -> dict:
     if current_row:
         rows.append(current_row)
     if not rows:
-        rows.append([{"text": "🔄 Refresh Numbers", "callback_data": "refresh_reg", "style": "primary"}])
+        rows.append([{"text": "🔄 Refresh", "callback_data": "refresh_reg", "style": "primary"}])
     return {"inline_keyboard": rows}
 
 
-def _numbers_view(user_id: int, region_code: str, force_refresh: bool = False):
+def _numbers_view(user_id: int, region_code: str, force_refresh: bool = False, rotate: bool = False):
     by_region = _fetch_numbers_catalog(force=force_refresh)
     meta = by_region.get(region_code)
     if not meta or not meta["numbers"]:
-        text = "⚠️ <b>Nomor tidak ditemukan</b>\nBelum ada nomor tersisa untuk negara ini atau API sedang limit."
+        text = "⚠️ <b>Nomor habis</b> untuk negara ini."
         kb = {
             "inline_keyboard": [
+                [{"text": "🌍 Change Country", "callback_data": "home", "style": "danger"}],
                 [{"text": "👥 OTP Group", "url": OTP_GROUP_URL, "style": "primary"}],
-                [{"text": "🏠 Back to Main", "callback_data": "home", "style": "danger"}],
             ]
         }
         return text, kb
 
-    nums = meta["numbers"]
+    picked = _assign_fresh_batch(user_id, region_code, meta["numbers"], rotate=rotate)
+    if not picked:
+        text = "⚠️ <b>Nomor habis</b>."
+        kb = {"inline_keyboard": [[{"text": "🌍 Change Country", "callback_data": "home", "style": "danger"}]]}
+        return text, kb
+
     with _state_lock:
         sess = _user_sessions.setdefault(
             user_id,
-            {"region": region_code, "active_number": "", "watched_batch": [], "offset": 0},
+            {"region": region_code, "active_number": picked[0], "batch": picked, "seen_by_user": set()},
         )
-        sess["region"] = region_code
-        offset = sess.get("offset", 0) % len(nums)
-        sess["offset"] = offset
         active = sess.get("active_number", "")
-        if active in _used_numbers:
-            active = ""
-            sess["active_number"] = ""
-        watched_batch = [
-            n for n in (sess.get("watched_batch") or [])
-            if n not in _used_numbers and user_id in (_number_watchers.get(n) or set())
-        ]
-        sess["watched_batch"] = watched_batch
-
-    picked = [nums[(offset + i) % len(nums)] for i in range(min(NUMBERS_SHOWN, len(nums)))]
-
-    if watched_batch and len(watched_batch) > 1:
-        active_line = f"\n🎯 <b>Dipantau:</b> <b>{len(watched_batch)} nomor (Batch)</b>"
-    elif active:
-        active_line = f"\n🎯 <b>Dipantau:</b> <code>+{active}</code>"
-    else:
-        active_line = ""
+        if active not in picked:
+            active = picked[0]
+            sess["active_number"] = active
 
     text = (
-        f"✅ <b>Nomor Berhasil Diambil</b>\n\n"
-        f"🌍 <b>Negara:</b> {meta['country']} {meta['flag']}\n"
-        f"📦 <b>Range:</b> <code>{meta['range_name']}</code>\n"
-        f"⚡ <b>Pengiriman OTP:</b> Otomatis{active_line}\n\n"
-        f"🔔 <b>Menunggu OTP...</b> Klik nomor di bawah untuk memantau OTP-nya."
+        f"{meta['flag']} <b>{meta['country']}</b> • <code>{meta['range_name']}</code>\n"
+        f"🎯 Pantau: <code>+{active}</code> • ⚡ Auto OTP"
     )
 
     kb_rows = []
     for n in picked:
-        is_watched = (n == active) or (n in watched_batch)
-        mark = "🟢 " if is_watched else "📋 "
-        btn_style = "success" if is_watched else "primary"
+        is_active = (n == active)
+        mark = "🟢 " if is_active else "📋 "
+        btn_style = "success" if is_active else "primary"
         kb_rows.append([{"text": f"{mark}+{n}", "callback_data": f"pick:{region_code}:{n}", "style": btn_style}])
 
     all_nums_text = "\n".join(f"+{n}" for n in picked)
-    kb_rows.append([
-        {
-            "text": "📋 Copy All Numbers",
-            "copy_text": {"text": all_nums_text},
-            "callback_data": f"copyall:{region_code}",
-            "style": "primary",
-        }
-    ])
+    kb_rows.append([{"text": "📋 Copy All Numbers", "copy_text": {"text": all_nums_text}, "style": "primary"}])
     kb_rows.append([{"text": "🔄 Change Number", "callback_data": f"chgnum:{region_code}", "style": "success"}])
     kb_rows.append([{"text": "🌍 Change Country", "callback_data": "home", "style": "danger"}])
     if OTP_GROUP_URL:
@@ -539,8 +568,8 @@ def _numbers_view(user_id: int, region_code: str, force_refresh: bool = False):
     return text, {"inline_keyboard": kb_rows}
 
 
-def _handle_command_start(chat_id: int, user_id: int, edit_msg_id=None):
-    ok, lock_text, lock_kb = _check_force_join(user_id)
+def _handle_command_start(chat_id: int, user_id: int, edit_msg_id=None, bypass_join_cache: bool = False):
+    ok, lock_text, lock_kb = _check_force_join(user_id, bypass_cache=bypass_join_cache)
     if not ok:
         send_tg_message(chat_id, lock_text, reply_markup=lock_kb, edit_message_id=edit_msg_id)
         return
@@ -548,10 +577,8 @@ def _handle_command_start(chat_id: int, user_id: int, edit_msg_id=None):
     by_region = _fetch_numbers_catalog(force=False)
     total_nums = sum(len(v["numbers"]) for v in by_region.values())
     text = (
-        f"🕷️ <b>SPDRMT OTP BOT</b>\n\n"
-        f"📊 Total Nomor Tersedia: <b>{total_nums}</b>\n"
-        f"🌍 Negara Aktif: <b>{len(by_region)}</b>\n\n"
-        f"Silakan pilih negara di bawah untuk mengambil nomor & menerima OTP otomatis:"
+        f"🕷️ <b>SpiderAi.V2</b>\n"
+        f"📊 Stok: <b>{total_nums}</b> • 🌍 Negara: <b>{len(by_region)}</b>"
     )
     markup = _main_menu_markup(by_region)
     if OTP_GROUP_URL:
@@ -570,13 +597,13 @@ def _handle_callback(cb: dict):
     data = str(cb.get("data") or "")
 
     if data == "check_join":
-        ok, lock_text, lock_kb = _check_force_join(user_id)
+        ok, lock_text, lock_kb = _check_force_join(user_id, bypass_cache=True)
         if not ok:
-            answer_callback(cb_id, "Belum join semua grup/channel!")
+            answer_callback(cb_id, "Belum join grup/channel!")
             send_tg_message(chat_id, lock_text, reply_markup=lock_kb, edit_message_id=msg_id)
             return
         answer_callback(cb_id, "Terverifikasi!")
-        _handle_command_start(chat_id, user_id, edit_message_id=msg_id)
+        _handle_command_start(chat_id, user_id, edit_message_id=msg_id, bypass_join_cache=True)
         return
 
     ok, lock_text, lock_kb = _check_force_join(user_id)
@@ -592,52 +619,15 @@ def _handle_callback(cb: dict):
 
     if data.startswith("reg:"):
         region_code = data.split(":", 1)[1]
-        with _state_lock:
-            sess = _user_sessions.setdefault(
-                user_id,
-                {"region": region_code, "active_number": "", "watched_batch": [], "offset": 0},
-            )
-            sess["region"] = region_code
-            sess["offset"] = 0
         answer_callback(cb_id)
-        text, kb = _numbers_view(user_id, region_code)
-        send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
-        return
-
-    if data.startswith("copyall:"):
-        region_code = data.split(":", 1)[1]
-        by_region = _fetch_numbers_catalog(force=False)
-        nums = (by_region.get(region_code) or {}).get("numbers") or []
-        with _state_lock:
-            sess = _user_sessions.setdefault(
-                user_id,
-                {"region": region_code, "active_number": "", "watched_batch": [], "offset": 0},
-            )
-            offset = sess.get("offset", 0) % max(1, len(nums))
-            raw_picked = [nums[(offset + i) % len(nums)] for i in range(min(NUMBERS_SHOWN, len(nums)))] if nums else []
-            for n in raw_picked:
-                _number_watchers.setdefault(n, set()).add(user_id)
-            sess["watched_batch"] = list(raw_picked)
-            if raw_picked:
-                sess["active_number"] = raw_picked[0]
-        answer_callback(cb_id, f"Pantau {len(raw_picked)} nomor")
-        text, kb = _numbers_view(user_id, region_code)
+        text, kb = _numbers_view(user_id, region_code, rotate=True)
         send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
         return
 
     if data.startswith("chgnum:"):
         region_code = data.split(":", 1)[1]
-        by_region = _fetch_numbers_catalog(force=False)
-        nums = (by_region.get(region_code) or {}).get("numbers") or []
-        with _state_lock:
-            sess = _user_sessions.setdefault(
-                user_id,
-                {"region": region_code, "active_number": "", "watched_batch": [], "offset": 0},
-            )
-            if nums:
-                sess["offset"] = (sess.get("offset", 0) + NUMBERS_SHOWN) % len(nums)
-        answer_callback(cb_id, "Nomor diganti")
-        text, kb = _numbers_view(user_id, region_code)
+        answer_callback(cb_id, "Nomor baru")
+        text, kb = _numbers_view(user_id, region_code, rotate=True)
         send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
         return
 
@@ -648,20 +638,12 @@ def _handle_callback(cb: dict):
         with _state_lock:
             sess = _user_sessions.setdefault(
                 user_id,
-                {"region": region_code, "active_number": chosen, "watched_batch": [], "offset": 0},
+                {"region": region_code, "active_number": chosen, "batch": [], "seen_by_user": set()},
             )
-            old_num = sess.get("active_number", "")
-            old_batch = list(sess.get("watched_batch") or [])
-            for n in old_batch:
-                if n != chosen and n in _number_watchers:
-                    _number_watchers[n].discard(user_id)
-            if old_num and old_num != chosen and old_num in _number_watchers:
-                _number_watchers[old_num].discard(user_id)
-            sess["watched_batch"] = []
             sess["active_number"] = chosen
             if chosen:
                 _number_watchers.setdefault(chosen, set()).add(user_id)
-        answer_callback(cb_id, f"Memantau +{chosen}")
+        answer_callback(cb_id, f"Dipilih +{chosen}")
         text, kb = _numbers_view(user_id, region_code or sess.get("region", ""))
         send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
         return
@@ -680,7 +662,7 @@ def _process_update(upd: dict):
     user_id = int(user.get("id") or chat_id)
 
     if chat.get("type") == "private" and text.startswith("/start"):
-        _handle_command_start(chat_id, user_id)
+        _handle_command_start(chat_id, user_id, bypass_join_cache=True)
 
 
 def _route_otp_to_targets(otp: str, sender: str, flag: str, region_code: str, recipient: str, sms_text: str):
@@ -872,4 +854,4 @@ def index():
 if __name__ == "__main__":
     ensure_workers_started()
     app.run(host="0.0.0.0", port=PORT, debug=False)
-    
+            
