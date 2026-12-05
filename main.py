@@ -392,25 +392,32 @@ def _fetch_numbers_catalog(force: bool = False) -> dict:
     collected = []
 
     for page in range(1, NUMBERS_MAX_PAGES + 1):
-        r = _api_session.get(
-            f"{IVAS_API_BASE}/numbers",
-            headers=headers,
-            params={"per_page": NUMBERS_PER_PAGE, "page": page},
-            timeout=15,
-        )
-        if r.status_code == 429:
-            _log("API-429", "Numbers endpoint rate limited")
-            break
-        r.raise_for_status()
-        body = r.json()
-        if not isinstance(body, dict) or not body.get("success"):
-            break
-        rows = body.get("data") or []
-        if not isinstance(rows, list) or not rows:
-            break
-        collected.extend(rows)
-        pag = body.get("pagination") or {}
-        if int(pag.get("current_page", page)) >= int(pag.get("last_page", page)):
+        try:
+            r = _api_session.get(
+                f"{IVAS_API_BASE}/numbers",
+                headers=headers,
+                params={"per_page": NUMBERS_PER_PAGE, "page": page},
+                timeout=15,
+            )
+            if r.status_code == 429:
+                _log("API-429", f"Numbers page {page} rate limited")
+                if page == 1:
+                    break
+                time.sleep(2.0)
+                continue
+            r.raise_for_status()
+            body = r.json()
+            if not isinstance(body, dict) or not body.get("success"):
+                break
+            rows = body.get("data") or []
+            if not isinstance(rows, list) or not rows:
+                break
+            collected.extend(rows)
+            pag = body.get("pagination") or {}
+            if int(pag.get("current_page", page)) >= int(pag.get("last_page", page)):
+                break
+        except Exception as e:
+            _log("CAT-ERR", f"page {page}: {e}")
             break
 
     by_region = {}
@@ -433,6 +440,8 @@ def _fetch_numbers_catalog(force: bool = False) -> dict:
         if by_region:
             _numbers_cache["by_region"] = by_region
             _numbers_cache["ts"] = now
+            summary = ", ".join(f"{k}={len(v['numbers'])}" for k, v in sorted(by_region.items()))
+            _log("CAT", f"Loaded {len(collected)} rows -> {summary}")
         return _filter_catalog_locked(_numbers_cache["by_region"])
 def _main_menu_markup(by_region: dict) -> dict:
     rows = []
