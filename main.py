@@ -23,10 +23,10 @@ REQUIRED_CHANNEL_ID_RAW = os.getenv("REQUIRED_CHANNEL_ID", "").strip()
 REQUIRED_GROUP_URL = os.getenv("REQUIRED_GROUP_URL", OTP_GROUP_URL).strip()
 REQUIRED_CHANNEL_URL = os.getenv("REQUIRED_CHANNEL_URL", ALL_FILES_URL).strip()
 
-POLL_INTERVAL = max(6.5, float(os.getenv("POLL_INTERVAL", "9")))
+POLL_INTERVAL = max(6.5, float(os.getenv("POLL_INTERVAL", "10")))
 NUMBERS_CACHE_TTL = max(30.0, float(os.getenv("NUMBERS_CACHE_TTL", "180")))
 NUMBERS_PER_PAGE = min(500, max(100, int(os.getenv("NUMBERS_PER_PAGE", "200"))))
-NUMBERS_MAX_PAGES = max(1, min(15, int(os.getenv("NUMBERS_MAX_PAGES", "8"))))
+NUMBERS_MAX_PAGES = max(1, min(6, int(os.getenv("NUMBERS_MAX_PAGES", "5"))))
 NUMBERS_SHOWN = max(3, min(10, int(os.getenv("NUMBERS_SHOWN", "6"))))
 OTP_BURN_AFTER = max(1, int(os.getenv("OTP_BURN_AFTER", "2")))
 JOIN_CACHE_TTL = 10.0
@@ -491,7 +491,7 @@ def _fetch_catalog_from_api():
     headers = {"Authorization": f"Bearer {IVAS_API_KEY}", "Accept": "application/json"}
     collected = []
     seen_nums = set()
-    max_pages = max(NUMBERS_MAX_PAGES, 7)
+    max_pages = max(1, min(NUMBERS_MAX_PAGES, 5))
 
     try:
         for page in range(1, max_pages + 1):
@@ -505,17 +505,8 @@ def _fetch_catalog_from_api():
                 timeout=12,
             )
             if r.status_code == 429:
-                _log("API-429", f"Numbers page {page} rate limited, retry once...")
-                time.sleep(5.0)
-                r = _api_session.get(
-                    f"{IVAS_API_BASE}/numbers",
-                    headers=headers,
-                    params={"per_page": NUMBERS_PER_PAGE, "page": page},
-                    timeout=12,
-                )
-                if r.status_code == 429:
-                    _log("API-429", f"Skip page {page} still 429")
-                    continue
+                _log("API-429", f"Numbers page {page} rate limited, stop catalog fetch")
+                break
 
             r.raise_for_status()
             body = r.json()
@@ -797,17 +788,15 @@ def _route_otp_to_targets(otp: str, sender: str, flag: str, region_code: str, re
     app_icon, app_tag = detect_app_meta(sms_text, sender)
     svc = {"icon": app_icon, "tag": app_tag, "sender": sender}
 
-    copy_val = otp if (otp and otp != "-") else (clean_num or "-")
-    btn_label = f"📩 {otp}" if (otp and otp != "-") else f"📋 +{clean_num}"
-
     group_msg_body = build_otp_message(otp, svc, flag, country, region_code, recipient, sms_text)
     bot_msg_body = build_bot_simple_otp_message(otp, sender, flag, region_code, recipient, sms_text)
 
     group_rows = [
         [
             {
-                "text": btn_label,
-                "copy_text": {"text": str(copy_val)},
+                "text": f"📩 {otp}",
+                "copy_text": {"text": otp},
+                "style": "primary",
             }
         ]
     ]
@@ -817,6 +806,7 @@ def _route_otp_to_targets(otp: str, sender: str, flag: str, region_code: str, re
                 {
                     "text": "📁 All Files",
                     "url": ALL_FILES_URL,
+                    "style": "success",
                 }
             ]
         )
@@ -826,8 +816,9 @@ def _route_otp_to_targets(otp: str, sender: str, flag: str, region_code: str, re
         "inline_keyboard": [
             [
                 {
-                    "text": btn_label,
-                    "copy_text": {"text": str(copy_val)},
+                    "text": f"📩 {otp}",
+                    "copy_text": {"text": otp},
+                    "style": "primary",
                 }
             ]
         ]
@@ -980,4 +971,3 @@ def index():
 if __name__ == "__main__":
     ensure_workers_started()
     app.run(host="0.0.0.0", port=PORT, debug=False)
-        
