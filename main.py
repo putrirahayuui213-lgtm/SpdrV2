@@ -23,10 +23,10 @@ REQUIRED_CHANNEL_ID_RAW = os.getenv("REQUIRED_CHANNEL_ID", "").strip()
 REQUIRED_GROUP_URL = os.getenv("REQUIRED_GROUP_URL", OTP_GROUP_URL).strip()
 REQUIRED_CHANNEL_URL = os.getenv("REQUIRED_CHANNEL_URL", ALL_FILES_URL).strip()
 
-POLL_INTERVAL = max(6.5, float(os.getenv("POLL_INTERVAL", "7")))
-NUMBERS_CACHE_TTL = max(20.0, float(os.getenv("NUMBERS_CACHE_TTL", "60")))
-NUMBERS_PER_PAGE = min(500, max(50, int(os.getenv("NUMBERS_PER_PAGE", "200"))))
-NUMBERS_MAX_PAGES = max(1, min(15, int(os.getenv("NUMBERS_MAX_PAGES", "12"))))
+POLL_INTERVAL = max(6.5, float(os.getenv("POLL_INTERVAL", "8")))
+NUMBERS_CACHE_TTL = max(25.0, float(os.getenv("NUMBERS_CACHE_TTL", "90")))
+NUMBERS_PER_PAGE = min(500, max(100, int(os.getenv("NUMBERS_PER_PAGE", "500"))))
+NUMBERS_MAX_PAGES = max(1, min(5, int(os.getenv("NUMBERS_MAX_PAGES", "2"))))
 NUMBERS_SHOWN = max(3, min(10, int(os.getenv("NUMBERS_SHOWN", "6"))))
 OTP_BURN_AFTER = max(1, int(os.getenv("OTP_BURN_AFTER", "2")))
 JOIN_CACHE_TTL = 10.0
@@ -59,15 +59,26 @@ COUNTRY_INFO = {
     "855": ("🇰🇭", "Cambodia", "KH"),
     "856": ("🇱🇦", "Laos", "LA"),
     "880": ("🇧🇩", "Bangladesh", "BD"),
+    "963": ("🇸🇾", "Syria", "SY"),
+    "964": ("🇮🇶", "Iraq", "IQ"),
     "966": ("🇸🇦", "Saudi Arabia", "SA"),
+    "967": ("🇾🇪", "Yemen", "YE"),
     "971": ("🇦🇪", "UAE", "AE"),
+    "972": ("🇮🇱", "Israel", "IL"),
+    "974": ("🇶🇦", "Qatar", "QA"),
+    "998": ("🇺🇿", "Uzbekistan", "UZ"),
     "20": ("🇪🇬", "Egypt", "EG"),
     "27": ("🇿🇦", "South Africa", "ZA"),
     "33": ("🇫🇷", "France", "FR"),
     "34": ("🇪🇸", "Spain", "ES"),
     "44": ("🇬🇧", "United Kingdom", "GB"),
     "49": ("🇩🇪", "Germany", "DE"),
+    "51": ("🇵🇪", "Peru", "PE"),
+    "52": ("🇲🇽", "Mexico", "MX"),
+    "54": ("🇦🇷", "Argentina", "AR"),
     "55": ("🇧🇷", "Brazil", "BR"),
+    "57": ("🇨🇴", "Colombia", "CO"),
+    "58": ("🇻🇪", "Venezuela", "VE"),
     "60": ("🇲🇾", "Malaysia", "MY"),
     "62": ("🇮🇩", "Indonesia", "ID"),
     "63": ("🇵🇭", "Philippines", "PH"),
@@ -77,6 +88,8 @@ COUNTRY_INFO = {
     "90": ("🇹🇷", "Turkey", "TR"),
     "91": ("🇮🇳", "India", "IN"),
     "92": ("🇵🇰", "Pakistan", "PK"),
+    "94": ("🇱🇰", "Sri Lanka", "LK"),
+    "98": ("🇮🇷", "Iran", "IR"),
     "1": ("🇺🇸", "USA / Canada", "US"),
     "7": ("🇷🇺", "Russia / KZ", "RU"),
 }
@@ -419,6 +432,8 @@ def _check_force_join(user_id: int, bypass_cache: bool = False):
 def _filter_catalog_locked(raw_by_region: dict) -> dict:
     filtered = {}
     for code, meta in raw_by_region.items():
+        if code == "INTL":
+            continue
         avail = [n for n in (meta.get("numbers") or []) if n not in _used_numbers]
         if avail:
             filtered[code] = {
@@ -464,7 +479,7 @@ def _extract_rows_and_pages(body: dict, page: int):
     if not isinstance(pag, dict):
         pag = {}
     curr = int(pag.get("current_page") or pag.get("page") or body.get("current_page") or page)
-    last = int(pag.get("last_page") or pag.get("total_pages") or body.get("last_page") or max(page + 1, curr))
+    last = int(pag.get("last_page") or pag.get("total_pages") or body.get("last_page") or page)
     return rows, curr, last
 def _fetch_catalog_from_api():
     global _catalog_refreshing
@@ -476,20 +491,18 @@ def _fetch_catalog_from_api():
     headers = {"Authorization": f"Bearer {IVAS_API_KEY}", "Accept": "application/json"}
     collected = []
     seen_nums = set()
-    max_pages = max(NUMBERS_MAX_PAGES, 12)
 
     try:
-        for page in range(1, max_pages + 1):
+        for page in range(1, NUMBERS_MAX_PAGES + 1):
             r = _api_session.get(
                 f"{IVAS_API_BASE}/numbers",
                 headers=headers,
-                params={"per_page": NUMBERS_PER_PAGE, "limit": NUMBERS_PER_PAGE, "page": page},
-                timeout=12,
+                params={"per_page": NUMBERS_PER_PAGE, "page": page},
+                timeout=10,
             )
             if r.status_code == 429:
                 _log("API-429", f"Numbers page {page} rate limited")
-                time.sleep(2.5)
-                continue
+                break
             r.raise_for_status()
             body = r.json()
             if not isinstance(body, dict):
@@ -512,9 +525,7 @@ def _fetch_catalog_from_api():
                         seen_nums.add(n)
                         collected.append({"number": n})
                         new_on_page += 1
-            if new_on_page == 0:
-                break
-            if page >= last and len(rows) < NUMBERS_PER_PAGE:
+            if new_on_page == 0 or curr >= last:
                 break
 
         by_region = {}
@@ -523,6 +534,8 @@ def _fetch_catalog_from_api():
             if not num:
                 continue
             flag, country, region_code = detect_country_meta(num)
+            if region_code == "INTL":
+                continue
             entry = by_region.setdefault(
                 region_code,
                 {"flag": flag, "country": country, "numbers": []},
