@@ -24,9 +24,9 @@ REQUIRED_GROUP_URL = os.getenv("REQUIRED_GROUP_URL", OTP_GROUP_URL).strip()
 REQUIRED_CHANNEL_URL = os.getenv("REQUIRED_CHANNEL_URL", ALL_FILES_URL).strip()
 
 POLL_INTERVAL = max(6.5, float(os.getenv("POLL_INTERVAL", "8")))
-NUMBERS_CACHE_TTL = max(25.0, float(os.getenv("NUMBERS_CACHE_TTL", "90")))
-NUMBERS_PER_PAGE = min(500, max(100, int(os.getenv("NUMBERS_PER_PAGE", "500"))))
-NUMBERS_MAX_PAGES = max(1, min(5, int(os.getenv("NUMBERS_MAX_PAGES", "2"))))
+NUMBERS_CACHE_TTL = max(25.0, float(os.getenv("NUMBERS_CACHE_TTL", "180")))
+NUMBERS_PER_PAGE = min(500, max(100, int(os.getenv("NUMBERS_PER_PAGE", "200"))))
+NUMBERS_MAX_PAGES = max(1, min(10, int(os.getenv("NUMBERS_MAX_PAGES", "7"))))
 NUMBERS_SHOWN = max(3, min(10, int(os.getenv("NUMBERS_SHOWN", "6"))))
 OTP_BURN_AFTER = max(1, int(os.getenv("OTP_BURN_AFTER", "2")))
 JOIN_CACHE_TTL = 10.0
@@ -491,18 +491,32 @@ def _fetch_catalog_from_api():
     headers = {"Authorization": f"Bearer {IVAS_API_KEY}", "Accept": "application/json"}
     collected = []
     seen_nums = set()
+    max_pages = max(NUMBERS_MAX_PAGES, 7)
 
     try:
-        for page in range(1, NUMBERS_MAX_PAGES + 1):
+        for page in range(1, max_pages + 1):
+            if page > 1:
+                time.sleep(1.5)
+
             r = _api_session.get(
                 f"{IVAS_API_BASE}/numbers",
                 headers=headers,
                 params={"per_page": NUMBERS_PER_PAGE, "page": page},
-                timeout=10,
+                timeout=12,
             )
             if r.status_code == 429:
-                _log("API-429", f"Numbers page {page} rate limited")
-                break
+                _log("API-429", f"Numbers page {page} rate limited, retry once...")
+                time.sleep(4.5)
+                r = _api_session.get(
+                    f"{IVAS_API_BASE}/numbers",
+                    headers=headers,
+                    params={"per_page": NUMBERS_PER_PAGE, "page": page},
+                    timeout=12,
+                )
+                if r.status_code == 429:
+                    _log("API-429", f"Skip page {page} still 429")
+                    continue
+
             r.raise_for_status()
             body = r.json()
             if not isinstance(body, dict):
@@ -510,6 +524,7 @@ def _fetch_catalog_from_api():
             rows, curr, last = _extract_rows_and_pages(body, page)
             if not rows:
                 break
+
             new_on_page = 0
             for row in rows:
                 if isinstance(row, dict):
@@ -525,7 +540,8 @@ def _fetch_catalog_from_api():
                         seen_nums.add(n)
                         collected.append({"number": n})
                         new_on_page += 1
-            if new_on_page == 0 or curr >= last:
+
+            if len(rows) < NUMBERS_PER_PAGE and curr >= last:
                 break
 
         by_region = {}
