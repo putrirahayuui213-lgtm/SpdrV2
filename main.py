@@ -561,7 +561,7 @@ def _fetch_catalog_from_api():
                     page_new += 1
                     newly_added += 1
 
-            elif page >= NUMBERS_MAX_PAGES:
+            if page >= NUMBERS_MAX_PAGES:
                 next_page_after = 1
                 break
             else:
