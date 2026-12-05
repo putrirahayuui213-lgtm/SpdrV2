@@ -548,9 +548,7 @@ def _handle_callback(cb: dict):
             if chosen:
                 _number_watchers.setdefault(chosen, set()).add(user_id)
         answer_callback(cb_id, f"Memantau +{chosen}")
-        text, kb = _numbers_view(u
-
-  def _process_update(upd: dict):
+ def _process_update(upd: dict):
     if "callback_query" in upd:
         _handle_callback(upd["callback_query"])
         return
