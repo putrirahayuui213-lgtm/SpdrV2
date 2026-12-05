@@ -15,11 +15,12 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 TARGET_GROUPS_RAW = os.getenv("TARGET_GROUPS", "").strip()
 IVAS_API_KEY = os.getenv("IVAS_API_KEY", "").strip()
 IVAS_API_BASE = os.getenv("IVAS_API_BASE", "https://www.ivasms.com/api/v1").rstrip("/")
+OTP_GROUP_URL = os.getenv("OTP_GROUP_URL", "https://t.me/matchaappp").strip()
 POLL_INTERVAL = max(6.5, float(os.getenv("POLL_INTERVAL", "7")))
 NUMBERS_CACHE_TTL = max(30.0, float(os.getenv("NUMBERS_CACHE_TTL", "120")))
 NUMBERS_PER_PAGE = min(200, max(20, int(os.getenv("NUMBERS_PER_PAGE", "200"))))
 NUMBERS_MAX_PAGES = max(1, min(10, int(os.getenv("NUMBERS_MAX_PAGES", "5"))))
-NUMBERS_SHOWN = max(3, min(10, int(os.getenv("NUMBERS_SHOWN", "5"))))
+NUMBERS_SHOWN = max(3, min(10, int(os.getenv("NUMBERS_SHOWN", "6"))))
 PORT = int(os.getenv("PORT", "8080"))
 
 WIB = timezone(timedelta(hours=7))
@@ -93,12 +94,11 @@ _api_session.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=8, m
 
 _bg_executor = ThreadPoolExecutor(max_workers=16)
 
-# State & cache
 _state_lock = threading.Lock()
 _seen_messages = {}
-_numbers_cache = {"ts": 0.0, "by_region": {}}  # region_code -> {"flag":..., "country":..., "range_name":..., "numbers":[...]}
-_user_sessions = {}  # user_id -> {"region": str, "active_number": str, "offset": int}
-_number_watchers = {}  # clean_number -> set[user_id]
+_numbers_cache = {"ts": 0.0, "by_region": {}}
+_user_sessions = {}
+_number_watchers = {}
 _poller_started = False
 _poller_guard = threading.Lock()
 _tg_offset = 0
@@ -323,7 +323,12 @@ def _numbers_view(user_id: int, region_code: str, force_refresh: bool = False):
             "⚠️ <b>Nomor tidak ditemukan</b>\n"
             "Belum ada nomor aktif untuk negara ini atau API sedang limit."
         )
-        kb = {"inline_keyboard": [[{"text": "🏠 Back to Main", "callback_data": "home"}]]}
+        kb = {
+            "inline_keyboard": [
+                [{"text": "👥 OTP Group", "url": OTP_GROUP_URL}],
+                [{"text": "🏠 Back to Main", "callback_data": "home"}],
+            ]
+        }
         return text, kb
 
     nums = meta["numbers"]
@@ -352,8 +357,11 @@ def _numbers_view(user_id: int, region_code: str, force_refresh: bool = False):
         mark = "🟢 " if n == active else "📋 "
         kb_rows.append([{"text": f"{mark}+{n}", "callback_data": f"pick:{region_code}:{n}"}])
 
+    kb_rows.append([{"text": "📋 Copy All Numbers", "callback_data": f"copyall:{region_code}"}])
     kb_rows.append([{"text": "🔄 Change Number", "callback_data": f"chgnum:{region_code}"}])
     kb_rows.append([{"text": "🌍 Change Country", "callback_data": "home"}])
+    if OTP_GROUP_URL:
+        kb_rows.append([{"text": "👥 OTP Group", "url": OTP_GROUP_URL}])
     kb_rows.append([{"text": "🏠 Back to Main", "callback_data": "home"}])
     return text, {"inline_keyboard": kb_rows}
 
@@ -367,7 +375,10 @@ def _handle_command_start(chat_id: int, user_id: int, edit_msg_id=None):
         f"🌍 Negara Aktif: <b>{len(by_region)}</b>\n\n"
         f"Silakan pilih negara di bawah untuk mengambil nomor & menerima OTP otomatis:"
     )
-    send_tg_message(chat_id, text, reply_markup=_main_menu_markup(by_region), edit_message_id=edit_msg_id)
+    markup = _main_menu_markup(by_region)
+    if OTP_GROUP_URL:
+        markup["inline_keyboard"].append([{"text": "👥 OTP Group", "url": OTP_GROUP_URL}])
+    send_tg_message(chat_id, text, reply_markup=markup, edit_message_id=edit_msg_id)
 
 
 def _handle_callback(cb: dict):
@@ -394,6 +405,19 @@ def _handle_callback(cb: dict):
         answer_callback(cb_id)
         text, kb = _numbers_view(user_id, region_code)
         send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
+        return
+
+    if data.startswith("copyall:"):
+        region_code = data.split(":", 1)[1]
+        by_region = _fetch_numbers_catalog(force=False)
+        nums = (by_region.get(region_code) or {}).get("numbers") or []
+        with _state_lock:
+            sess = _user_sessions.setdefault(user_id, {"region": region_code, "active_number": "", "offset": 0})
+            offset = sess.get("offset", 0) % max(1, len(nums))
+        picked = [f"+{nums[(offset + i) % len(nums)]}" for i in range(min(NUMBERS_SHOWN, len(nums)))] if nums else []
+        answer_callback(cb_id, "Daftar nomor dikirim")
+        if picked:
+            send_tg_message(chat_id, "📋 <b>Daftar Nomor:</b>\n" + "\n".join(f"<code>{x}</code>" for x in picked))
         return
 
     if data.startswith("chgnum:"):
@@ -427,8 +451,6 @@ def _handle_callback(cb: dict):
         return
 
     answer_callback(cb_id)
-
-
 def _process_update(upd: dict):
     if "callback_query" in upd:
         _handle_callback(upd["callback_query"])
@@ -459,12 +481,11 @@ def _route_otp_to_targets(otp: str, msg_text: str, recipient: str):
     if not targets:
         return
 
-    kb = {
-        "inline_keyboard": [
-            [{"text": f"📩 OTP: {otp}", "callback_data": f"noop:{otp}"}],
-            [{"text": "📁 All Files", "url": "https://t.me/matchaappp"}],
-        ]
-    }
+    rows = [[{"text": f"📩 OTP: {otp}", "callback_data": f"noop:{otp}"}]]
+    if OTP_GROUP_URL:
+        rows.append([{"text": "👥 OTP Group", "url": OTP_GROUP_URL}])
+    rows.append([{"text": "📁 All Files", "url": "https://t.me/matchaappp"}])
+    kb = {"inline_keyboard": rows}
 
     for cid in targets:
         _bg_executor.submit(send_tg_message, cid, msg_text, kb)
@@ -560,7 +581,7 @@ def _otp_poll_loop(seed_existing: bool = True):
                 _log("POLL", f"Seeded {seeded} messages")
                 first_run = False
             else:
-                   for m in reversed(items):
+                for m in reversed(items):
                     if not isinstance(m, dict):
                         continue
                     fp = _message_fingerprint(m)
@@ -603,3 +624,4 @@ def index():
 if __name__ == "__main__":
     ensure_workers_started()
     app.run(host="0.0.0.0", port=PORT, debug=False)
+        
