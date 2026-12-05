@@ -357,7 +357,14 @@ def _numbers_view(user_id: int, region_code: str, force_refresh: bool = False):
         mark = "🟢 " if n == active else "📋 "
         kb_rows.append([{"text": f"{mark}+{n}", "callback_data": f"pick:{region_code}:{n}"}])
 
-    kb_rows.append([{"text": "📋 Copy All Numbers", "callback_data": f"copyall:{region_code}"}])
+    all_nums_text = "\n".join(f"+{n}" for n in picked)
+    kb_rows.append([
+        {
+            "text": "📋 Copy All Numbers",
+            "copy_text": {"text": all_nums_text},
+        }
+    ])
+    
     kb_rows.append([{"text": "🔄 Change Number", "callback_data": f"chgnum:{region_code}"}])
     kb_rows.append([{"text": "🌍 Change Country", "callback_data": "home"}])
     if OTP_GROUP_URL:
