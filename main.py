@@ -24,9 +24,10 @@ REQUIRED_GROUP_URL = os.getenv("REQUIRED_GROUP_URL", OTP_GROUP_URL).strip()
 REQUIRED_CHANNEL_URL = os.getenv("REQUIRED_CHANNEL_URL", ALL_FILES_URL).strip()
 
 POLL_INTERVAL = max(6.5, float(os.getenv("POLL_INTERVAL", "10")))
-NUMBERS_CACHE_TTL = max(30.0, float(os.getenv("NUMBERS_CACHE_TTL", "180")))
+NUMBERS_CACHE_TTL = max(25.0, float(os.getenv("NUMBERS_CACHE_TTL", "90")))
 NUMBERS_PER_PAGE = min(500, max(100, int(os.getenv("NUMBERS_PER_PAGE", "200"))))
-NUMBERS_MAX_PAGES = max(1, min(6, int(os.getenv("NUMBERS_MAX_PAGES", "5"))))
+NUMBERS_MAX_PAGES = max(1, min(15, int(os.getenv("NUMBERS_MAX_PAGES", "10"))))
+NUMBERS_BATCH_PAGES = max(1, min(4, int(os.getenv("NUMBERS_BATCH_PAGES", "2"))))
 NUMBERS_SHOWN = max(3, min(10, int(os.getenv("NUMBERS_SHOWN", "6"))))
 OTP_BURN_AFTER = max(1, int(os.getenv("OTP_BURN_AFTER", "2")))
 JOIN_CACHE_TTL = 10.0
@@ -120,7 +121,12 @@ _state_lock = threading.Lock()
 _catalog_refresh_lock = threading.Lock()
 _catalog_refreshing = False
 _seen_messages = {}
-_numbers_cache = {"ts": 0.0, "by_region": {}}
+_numbers_cache = {
+    "ts": 0.0,
+    "by_region": {},
+    "seen_all": set(),
+    "next_page": 1,
+}
 _join_cache = {}
 _user_sessions = {}
 _user_langs = {}
@@ -489,14 +495,20 @@ def _fetch_catalog_from_api():
         return
 
     headers = {"Authorization": f"Bearer {IVAS_API_KEY}", "Accept": "application/json"}
-    collected = []
-    seen_nums = set()
-    max_pages = max(1, min(NUMBERS_MAX_PAGES, 5))
+    with _state_lock:
+        start_page = int(_numbers_cache.get("next_page") or 1)
+        if start_page < 1 or start_page > NUMBERS_MAX_PAGES:
+            start_page = 1
+
+    pages_this_run = min(NUMBERS_BATCH_PAGES, NUMBERS_MAX_PAGES - start_page + 1)
+    end_page = start_page + pages_this_run - 1
+    newly_added = 0
+    next_page_after = start_page
 
     try:
-        for page in range(1, max_pages + 1):
-            if page > 1:
-                time.sleep(1.5)
+        for idx, page in enumerate(range(start_page, end_page + 1)):
+            if idx > 0:
+                time.sleep(2.0)
 
             r = _api_session.get(
                 f"{IVAS_API_BASE}/numbers",
@@ -505,20 +517,28 @@ def _fetch_catalog_from_api():
                 timeout=12,
             )
             if r.status_code == 429:
-                _log("API-429", f"Numbers page {page} rate limited, stop catalog fetch")
+                _log("API-429", f"Numbers page {page} rate limited, keep saved & resume at page {page}")
+                next_page_after = page
                 break
 
             r.raise_for_status()
             body = r.json()
             if not isinstance(body, dict):
-                break
-            rows, curr, last = _extract_rows_and_pages(body, page)
-            if not rows:
+                next_page_after = 1
                 break
 
-            new_on_page = 0
-            for row in rows:
-                if isinstance(row, dict):
+            rows, curr, last = _extract_rows_and_pages(body, page)
+            if not rows:
+                next_page_after = 1
+                break
+
+            page_new = 0
+            with _state_lock:
+                seen_all = _numbers_cache.setdefault("seen_all", set())
+                by_region = _numbers_cache.setdefault("by_region", {})
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
                     raw_n = (
                         row.get("number")
                         or row.get("phone")
@@ -527,35 +547,36 @@ def _fetch_catalog_from_api():
                         or ""
                     )
                     n = _clean_digits(raw_n)
-                    if n and n not in seen_nums:
-                        seen_nums.add(n)
-                        collected.append({"number": n})
-                        new_on_page += 1
+                    if not n or n in seen_all:
+                        continue
+                    flag, country, region_code = detect_country_meta(n)
+                    if region_code == "INTL":
+                        continue
+                    seen_all.add(n)
+                    entry = by_region.setdefault(
+                        region_code,
+                        {"flag": flag, "country": country, "numbers": []},
+                    )
+                    entry["numbers"].append(n)
+                    page_new += 1
+                    newly_added += 1
 
-            if len(rows) < NUMBERS_PER_PAGE and curr >= last:
+            if page >= last or len(rows) < NUMBERS_PER_PAGE:
+                next_page_after = 1
                 break
-
-        by_region = {}
-        for row in collected:
-            num = _clean_digits(row.get("number"))
-            if not num:
-                continue
-            flag, country, region_code = detect_country_meta(num)
-            if region_code == "INTL":
-                continue
-            entry = by_region.setdefault(
-                region_code,
-                {"flag": flag, "country": country, "numbers": []},
-            )
-            if num not in entry["numbers"]:
-                entry["numbers"].append(num)
+            elif page >= NUMBERS_MAX_PAGES:
+                next_page_after = 1
+                break
+            else:
+                next_page_after = page + 1
 
         with _state_lock:
-            if by_region:
-                _numbers_cache["by_region"] = by_region
-                _numbers_cache["ts"] = time.monotonic()
-                summary = ", ".join(f"{k}={len(v['numbers'])}" for k, v in sorted(by_region.items()))
-                _log("CAT", f"Loaded {len(collected)} unique -> {summary}")
+            _numbers_cache["next_page"] = next_page_after
+            _numbers_cache["ts"] = time.monotonic()
+            by_region = _numbers_cache.get("by_region") or {}
+            total_saved = sum(len(v["numbers"]) for v in by_region.values())
+            summary = ", ".join(f"{k}={len(v['numbers'])}" for k, v in sorted(by_region.items()))
+            _log("CAT", f"+{newly_added} new | saved={total_saved} -> {summary or 'empty'} (next_page={next_page_after})")
     except Exception as e:
         _log("CAT-ERR", f"{e}")
     finally:
@@ -971,3 +992,4 @@ def index():
 if __name__ == "__main__":
     ensure_workers_started()
     app.run(host="0.0.0.0", port=PORT, debug=False)
+            
