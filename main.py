@@ -561,14 +561,12 @@ def _fetch_catalog_from_api():
                     page_new += 1
                     newly_added += 1
 
-            if page >= last or len(rows) < NUMBERS_PER_PAGE:
-                next_page_after = 1
-                break
             elif page >= NUMBERS_MAX_PAGES:
                 next_page_after = 1
                 break
             else:
                 next_page_after = page + 1
+                
 
         with _state_lock:
             _numbers_cache["next_page"] = next_page_after
