@@ -15,7 +15,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 TARGET_GROUPS_RAW = os.getenv("TARGET_GROUPS", "").strip()
 IVAS_API_KEY = os.getenv("IVAS_API_KEY", "").strip()
 IVAS_API_BASE = os.getenv("IVAS_API_BASE", "https://www.ivasms.com/api/v1").rstrip("/")
-OTP_GROUP_URL = os.getenv("OTP_GROUP_URL", "https://t.me/+js1I9WYaFAQ1YjQ9").strip()
+OTP_GROUP_URL = os.getenv("OTP_GROUP_URL", "https://t.me/matchaappp").strip()
 POLL_INTERVAL = max(6.5, float(os.getenv("POLL_INTERVAL", "7")))
 NUMBERS_CACHE_TTL = max(30.0, float(os.getenv("NUMBERS_CACHE_TTL", "120")))
 NUMBERS_PER_PAGE = min(200, max(20, int(os.getenv("NUMBERS_PER_PAGE", "200"))))
@@ -176,7 +176,15 @@ def detect_app_meta(sms_text: str, sender: str = ""):
     return "📩", "SMS"
 
 
-def build_otp_message(otp: str, sender: str, flag: str, region_code: str, num_str: str, sms_text: str) -> str:
+def build_otp_message(
+    otp: str,
+    sender: str,
+    flag: str,
+    region_code: str,
+    num_str: str,
+    sms_text: str,
+    for_group: bool = False,
+) -> str:
     raw_num = _clean_digits(num_str)
     if len(raw_num) >= 8:
         phone_formatted = f"<b>{raw_num[:4]}•🕷️•{raw_num[-4:]}</b>"
@@ -185,8 +193,16 @@ def build_otp_message(otp: str, sender: str, flag: str, region_code: str, num_st
     prefix = raw_num[:6] if len(raw_num) >= 6 else raw_num
     clean_sms = (sms_text or "").replace("<#>", "").strip()
     app_icon, app_tag = detect_app_meta(clean_sms, sender)
+
+    if for_group:
+        return (
+            f"¤ {flag} <b>{region_code}</b> • {app_icon} <b>{app_tag}</b> ¤ {phone_formatted} ¤\n"
+            f"<b>Prefix:</b> <tg-spoiler>{prefix}</tg-spoiler>\n"
+            f"<blockquote>{clean_sms}</blockquote>"
+        )
+
     return (
-        f"¤ {flag} <b>{region_code}</b> • {app_icon} <b>{app_tag}</b> ¤ {phone_formatted} ¤\n"
+        f"{flag} <b>{region_code}</b> • {app_icon} <b>{app_tag}</b> • {phone_formatted}\n"
         f"<b>Prefix:</b> <tg-spoiler>{prefix}</tg-spoiler>\n"
         f"<blockquote>{clean_sms}</blockquote>"
     )
@@ -364,7 +380,6 @@ def _numbers_view(user_id: int, region_code: str, force_refresh: bool = False):
             "copy_text": {"text": all_nums_text},
         }
     ])
-    
     kb_rows.append([{"text": "🔄 Change Number", "callback_data": f"chgnum:{region_code}"}])
     kb_rows.append([{"text": "🌍 Change Country", "callback_data": "home"}])
     if OTP_GROUP_URL:
@@ -421,10 +436,14 @@ def _handle_callback(cb: dict):
         with _state_lock:
             sess = _user_sessions.setdefault(user_id, {"region": region_code, "active_number": "", "offset": 0})
             offset = sess.get("offset", 0) % max(1, len(nums))
-        picked = [f"+{nums[(offset + i) % len(nums)]}" for i in range(min(NUMBERS_SHOWN, len(nums)))] if nums else []
-        answer_callback(cb_id, "Daftar nomor dikirim")
-        if picked:
-            send_tg_message(chat_id, "📋 <b>Daftar Nomor:</b>\n" + "\n".join(f"<code>{x}</code>" for x in picked))
+            raw_picked = [nums[(offset + i) % len(nums)] for i in range(min(NUMBERS_SHOWN, len(nums)))] if nums else []
+            for n in raw_picked:
+                _number_watchers.setdefault(n, set()).add(user_id)
+            if raw_picked:
+                sess["active_number"] = raw_picked[0]
+        answer_callback(cb_id, f"Salin & pantau {len(raw_picked)} nomor")
+        text, kb = _numbers_view(user_id, region_code)
+        send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
         return
 
     if data.startswith("chgnum:"):
@@ -474,28 +493,31 @@ def _process_update(upd: dict):
         _handle_command_start(chat_id, user_id)
 
 
-def _route_otp_to_targets(otp: str, msg_text: str, recipient: str):
+def _route_otp_to_targets(
+    otp: str,
+    sender: str,
+    flag: str,
+    region_code: str,
+    recipient: str,
+    sms_text: str,
+):
     clean_num = _clean_digits(recipient)
     with _state_lock:
         watchers = list(_number_watchers.get(clean_num) or [])
 
-    targets = []
-    if watchers:
-        targets.extend(watchers)
-    else:
-        targets.extend(list_groups())
-
-    if not targets:
-        return
-
-    rows = [[{"text": f"📩 OTP: {otp}", "callback_data": f"noop:{otp}"}]]
+    rows = [[{"text": f"📋 {otp}", "callback_data": f"noop:{otp}"}]]
     if OTP_GROUP_URL:
-        rows.append([{"text": "👥 OTP Group", "url": OTP_GROUP_URL}])
-    rows.append([{"text": "📁 All Files", "url": "https://t.me/matchaappp"}])
+        rows.append([{"text": "📁 All Files", "url": OTP_GROUP_URL}])
     kb = {"inline_keyboard": rows}
 
-    for cid in targets:
-        _bg_executor.submit(send_tg_message, cid, msg_text, kb)
+    if watchers:
+        user_msg = build_otp_message(otp, sender, flag, region_code, recipient, sms_text, for_group=False)
+        for uid in watchers:
+            _bg_executor.submit(send_tg_message, uid, user_msg, kb)
+    else:
+        group_msg = build_otp_message(otp, sender, flag, region_code, recipient, sms_text, for_group=True)
+        for gid in list_groups():
+            _bg_executor.submit(send_tg_message, gid, group_msg, kb)
 
 
 def _message_fingerprint(m: dict) -> str:
@@ -600,8 +622,7 @@ def _otp_poll_loop(seed_existing: bool = True):
                     otp = extract_otp(sms_text)
                     flag, _, region_code = detect_country_meta(recipient)
                     _log("OTP-IN", f"num={recipient} code={region_code} otp={otp}")
-                    msg_text = build_otp_message(otp, sender, flag, region_code, recipient, sms_text)
-                    _route_otp_to_targets(otp, msg_text, recipient)
+                    _route_otp_to_targets(otp, sender, flag, region_code, recipient, sms_text)
         except Exception as e:
             _log("POLL-ERR", f"{e}")
             sleep_for = max(POLL_INTERVAL, 8.0)
@@ -631,4 +652,3 @@ def index():
 if __name__ == "__main__":
     ensure_workers_started()
     app.run(host="0.0.0.0", port=PORT, debug=False)
-        
