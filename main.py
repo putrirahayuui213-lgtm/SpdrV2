@@ -104,6 +104,8 @@ _api_session.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=8, m
 _bg_executor = ThreadPoolExecutor(max_workers=16)
 
 _state_lock = threading.Lock()
+_catalog_refresh_lock = threading.Lock()
+_catalog_refreshing = False
 _seen_messages = {}
 _numbers_cache = {"ts": 0.0, "by_region": {}}
 _join_cache = {}
@@ -155,15 +157,15 @@ def _t(user_id: int, key: str, **kw) -> str:
         "not_joined_toast": "Belum join grup/channel!",
         "force_join_toast": "Wajib join grup & channel dulu!",
         "verified_toast": "Terverifikasi!",
-        "no_numbers": "⚠️ <b>Nomor habis</b>",
-        "assigned": "{flag} <b>{country}</b> • <code>+{num}</code>",
+        "no_numbers": "⚠️ <b>Nomor sedang habis</b>",
+        "assigned_header": "📱 <b>Nomor Berhasil Didapatkan</b>\n\n🌍 <b>Negara:</b> {country} {flag}\n⚡ <b>Pengiriman OTP:</b> Otomatis\n\n🔔 <b>Menunggu OTP...</b> Kode akan langsung dikirim ke chat ini setelah diterima.",
         "copy_all": "📋 Copy All Numbers",
         "change_num": "🔄 Change Number",
         "change_country": "🌍 Change Country",
         "otp_group": "👥 OTP Group",
         "back_main": "🏠 Back to Main",
         "refresh": "🔄 Refresh",
-        "start_msg": "🕷️ <b>SpiderAi.V2</b>\n📊 Stok: <b>{total}</b> • 🌍 Negara: <b>{countries}</b>",
+        "start_msg": "🕷️ <b>SpiderAi.V2</b>\n\n📊 Stok: <b>{total}</b>\n🌍 Negara: <b>{countries}</b>\n\nPilih negara di bawah:",
         "new_num_toast": "Nomor baru",
         "picked_toast": "Dipilih +{num}",
     }
@@ -177,14 +179,14 @@ def _t(user_id: int, key: str, **kw) -> str:
         "force_join_toast": "Join group & channel first!",
         "verified_toast": "Verified!",
         "no_numbers": "⚠️ <b>Out of numbers</b>",
-        "assigned": "{flag} <b>{country}</b> • <code>+{num}</code>",
+        "assigned_header": "📱 <b>Number Assigned</b>\n\n🌍 <b>Country:</b> {country} {flag}\n⚡ <b>OTP Delivery:</b> Automatic\n\n🔔 <b>Waiting for OTP...</b> Codes will be sent straight to this chat once received.",
         "copy_all": "📋 Copy All Numbers",
         "change_num": "🔄 Change Number",
         "change_country": "🌍 Change Country",
         "otp_group": "👥 OTP Group",
         "back_main": "🏠 Back to Main",
         "refresh": "🔄 Refresh",
-        "start_msg": "🕷️ <b>SpiderAi.V2</b>\n📊 Stock: <b>{total}</b> • 🌍 Countries: <b>{countries}</b>",
+        "start_msg": "🕷️ <b>SpiderAi.V2</b>\n\n📊 Stock: <b>{total}</b>\n🌍 Countries: <b>{countries}</b>\n\nSelect a country below:",
         "new_num_toast": "New numbers",
         "picked_toast": "Selected +{num}",
     }
@@ -314,7 +316,7 @@ def build_bot_simple_otp_message(otp: str, sender: str, flag: str, region_code: 
     )
 
 
-def _tg_call(method: str, payload: dict, timeout: int = 8):
+def _tg_call(method: str, payload: dict, timeout: int = 5):
     if not BOT_TOKEN:
         return None
     try:
@@ -323,7 +325,7 @@ def _tg_call(method: str, payload: dict, timeout: int = 8):
         if data.get("ok"):
             return data.get("result")
         if r.status_code == 429:
-            wait = min(float(data.get("parameters", {}).get("retry_after", 1.5)), 2.0)
+            wait = min(float(data.get("parameters", {}).get("retry_after", 1.0)), 1.5)
             time.sleep(wait)
         else:
             _log("TG-ERR", f"{method}: {data.get('description', '?')}")
@@ -361,13 +363,13 @@ def send_tg_message(chat_id, text: str, reply_markup=None, edit_message_id=None)
 def answer_callback(callback_id: str, text: str = ""):
     if not callback_id:
         return
-    _tg_call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:180], "show_alert": False}, timeout=5)
+    _tg_call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:180], "show_alert": False}, timeout=4)
 
 
 def _is_member_of_chat(chat_target, user_id: int) -> bool:
     if not chat_target or not user_id:
         return True
-    res = _tg_call("getChatMember", {"chat_id": chat_target, "user_id": int(user_id)}, timeout=6)
+    res = _tg_call("getChatMember", {"chat_id": chat_target, "user_id": int(user_id)}, timeout=5)
     if not isinstance(res, dict):
         return True
     status = str(res.get("status") or "").lower()
@@ -466,32 +468,28 @@ def _extract_rows_and_pages(body: dict, page: int):
     return rows, curr, last
 
 
-def _fetch_numbers_catalog(force: bool = False) -> dict:
-    now = time.monotonic()
-    with _state_lock:
-        if not force and _numbers_cache["by_region"] and (now - _numbers_cache["ts"]) < NUMBERS_CACHE_TTL:
-            return _filter_catalog_locked(_numbers_cache["by_region"])
-
+def _fetch_catalog_from_api():
+    global _catalog_refreshing
     if not IVAS_API_KEY:
-        with _state_lock:
-            return _filter_catalog_locked(_numbers_cache["by_region"])
+        with _catalog_refresh_lock:
+            _catalog_refreshing = False
+        return
 
     headers = {"Authorization": f"Bearer {IVAS_API_KEY}", "Accept": "application/json"}
     collected = []
     seen_nums = set()
 
-    for page in range(1, NUMBERS_MAX_PAGES + 1):
-        try:
+    try:
+        for page in range(1, NUMBERS_MAX_PAGES + 1):
             r = _api_session.get(
                 f"{IVAS_API_BASE}/numbers",
                 headers=headers,
                 params={"per_page": NUMBERS_PER_PAGE, "page": page},
-                timeout=15,
+                timeout=10,
             )
             if r.status_code == 429:
                 _log("API-429", f"Numbers page {page} rate limited")
-                time.sleep(2.5)
-                continue
+                break
             r.raise_for_status()
             body = r.json()
             if not isinstance(body, dict):
@@ -509,29 +507,56 @@ def _fetch_numbers_catalog(force: bool = False) -> dict:
                         new_on_page += 1
             if new_on_page == 0 or curr >= last:
                 break
-        except Exception as e:
-            _log("CAT-ERR", f"page {page}: {e}")
-            break
 
-    by_region = {}
-    for row in collected:
-        num = _clean_digits(row.get("number"))
-        if not num:
-            continue
-        flag, country, region_code = detect_country_meta(num)
-        entry = by_region.setdefault(
-            region_code,
-            {"flag": flag, "country": country, "numbers": []},
-        )
-        if num not in entry["numbers"]:
-            entry["numbers"].append(num)
+        by_region = {}
+        for row in collected:
+            num = _clean_digits(row.get("number"))
+            if not num:
+                continue
+            flag, country, region_code = detect_country_meta(num)
+            entry = by_region.setdefault(
+                region_code,
+                {"flag": flag, "country": country, "numbers": []},
+            )
+            if num not in entry["numbers"]:
+                entry["numbers"].append(num)
 
+        with _state_lock:
+            if by_region:
+                _numbers_cache["by_region"] = by_region
+                _numbers_cache["ts"] = time.monotonic()
+                summary = ", ".join(f"{k}={len(v['numbers'])}" for k, v in sorted(by_region.items()))
+                _log("CAT", f"Loaded {len(collected)} unique -> {summary}")
+    except Exception as e:
+        _log("CAT-ERR", f"{e}")
+    finally:
+        with _catalog_refresh_lock:
+            _catalog_refreshing = False
+
+
+def _trigger_bg_catalog_refresh():
+    global _catalog_refreshing
+    with _catalog_refresh_lock:
+        if _catalog_refreshing:
+            return
+        _catalog_refreshing = True
+    _bg_executor.submit(_fetch_catalog_from_api)
+
+
+def _fetch_numbers_catalog(force: bool = False) -> dict:
+    now = time.monotonic()
     with _state_lock:
-        if by_region:
-            _numbers_cache["by_region"] = by_region
-            _numbers_cache["ts"] = now
-            summary = ", ".join(f"{k}={len(v['numbers'])}" for k, v in sorted(by_region.items()))
-            _log("CAT", f"Loaded {len(collected)} unique -> {summary}")
+        has_cache = bool(_numbers_cache["by_region"])
+        expired = (now - _numbers_cache["ts"]) >= NUMBERS_CACHE_TTL
+        cached_filtered = _filter_catalog_locked(_numbers_cache["by_region"]) if has_cache else {}
+
+    if has_cache:
+        if force or expired:
+            _trigger_bg_catalog_refresh()
+        return cached_filtered
+
+    _fetch_catalog_from_api()
+    with _state_lock:
         return _filter_catalog_locked(_numbers_cache["by_region"])
 def _assign_fresh_batch(user_id: int, region_code: str, nums: list, rotate: bool = False):
     global _global_alloc_cursor
@@ -565,8 +590,7 @@ def _assign_fresh_batch(user_id: int, region_code: str, nums: list, rotate: bool
             _number_watchers.setdefault(n, set()).add(user_id)
 
         sess["batch"] = chosen
-        if sess.get("active_number") not in chosen:
-            sess["active_number"] = chosen[0] if chosen else ""
+        sess["active_number"] = chosen[0] if chosen else ""
         return chosen
 
 
@@ -622,7 +646,7 @@ def _numbers_view(user_id: int, region_code: str, force_refresh: bool = False, r
             active = picked[0]
             sess["active_number"] = active
 
-    text = _t(user_id, "assigned", flag=meta["flag"], country=meta["country"], num=active)
+    text = _t(user_id, "assigned_header", flag=meta["flag"], country=meta["country"])
 
     kb_rows = []
     for n in picked:
@@ -668,12 +692,11 @@ def _handle_callback(cb: dict):
     data = str(cb.get("data") or "")
 
     if data == "check_join":
+        answer_callback(cb_id)
         ok, lock_text, lock_kb = _check_force_join(user_id, bypass_cache=True)
         if not ok:
-            answer_callback(cb_id, _t(user_id, "not_joined_toast"))
             send_tg_message(chat_id, lock_text, reply_markup=lock_kb, edit_message_id=msg_id)
             return
-        answer_callback(cb_id, _t(user_id, "verified_toast"))
         _handle_command_start(chat_id, user_id, edit_message_id=msg_id, bypass_join_cache=True)
         return
 
@@ -683,21 +706,20 @@ def _handle_callback(cb: dict):
         send_tg_message(chat_id, lock_text, reply_markup=lock_kb, edit_message_id=msg_id)
         return
 
+    answer_callback(cb_id)
+
     if data in ("home", "refresh_reg"):
-        answer_callback(cb_id)
         _handle_command_start(chat_id, user_id, edit_message_id=msg_id)
         return
 
     if data.startswith("reg:"):
         region_code = data.split(":", 1)[1]
-        answer_callback(cb_id)
         text, kb = _numbers_view(user_id, region_code, rotate=True)
         send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
         return
 
     if data.startswith("chgnum:"):
         region_code = data.split(":", 1)[1]
-        answer_callback(cb_id, _t(user_id, "new_num_toast"))
         text, kb = _numbers_view(user_id, region_code, rotate=True)
         send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
         return
@@ -714,12 +736,9 @@ def _handle_callback(cb: dict):
             sess["active_number"] = chosen
             if chosen:
                 _number_watchers.setdefault(chosen, set()).add(user_id)
-        answer_callback(cb_id, _t(user_id, "picked_toast", num=chosen))
         text, kb = _numbers_view(user_id, region_code or sess.get("region", ""))
         send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
         return
-
-    answer_callback(cb_id)
 def _process_update(upd: dict):
     if "callback_query" in upd:
         _handle_callback(upd["callback_query"])
@@ -926,4 +945,4 @@ def index():
 if __name__ == "__main__":
     ensure_workers_started()
     app.run(host="0.0.0.0", port=PORT, debug=False)
-                
+                    
