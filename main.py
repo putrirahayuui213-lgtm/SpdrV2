@@ -460,7 +460,6 @@ def _handle_command_start(chat_id: int, user_id: int, edit_msg_id=None):
         markup["inline_keyboard"].append([{"text": "👥 OTP Group", "url": OTP_GROUP_URL}])
     send_tg_message(chat_id, text, reply_markup=markup, edit_message_id=edit_msg_id)
 
-
 def _handle_callback(cb: dict):
     cb_id = cb.get("id", "")
     user = cb.get("from") or {}
@@ -549,7 +548,7 @@ def _handle_callback(cb: dict):
                 _number_watchers.setdefault(chosen, set()).add(user_id)
         answer_callback(cb_id, f"Memantau +{chosen}")
 
- def _process_update(upd: dict):
+def _process_update(upd: dict):
     if "callback_query" in upd:
         _handle_callback(upd["callback_query"])
         return
