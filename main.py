@@ -26,7 +26,7 @@ REQUIRED_CHANNEL_URL = os.getenv("REQUIRED_CHANNEL_URL", ALL_FILES_URL).strip()
 POLL_INTERVAL = max(6.5, float(os.getenv("POLL_INTERVAL", "7")))
 NUMBERS_CACHE_TTL = max(20.0, float(os.getenv("NUMBERS_CACHE_TTL", "60")))
 NUMBERS_PER_PAGE = min(500, max(50, int(os.getenv("NUMBERS_PER_PAGE", "200"))))
-NUMBERS_MAX_PAGES = max(1, min(15, int(os.getenv("NUMBERS_MAX_PAGES", "8"))))
+NUMBERS_MAX_PAGES = max(1, min(15, int(os.getenv("NUMBERS_MAX_PAGES", "12"))))
 NUMBERS_SHOWN = max(3, min(10, int(os.getenv("NUMBERS_SHOWN", "6"))))
 OTP_BURN_AFTER = max(1, int(os.getenv("OTP_BURN_AFTER", "2")))
 JOIN_CACHE_TTL = 10.0
@@ -163,7 +163,6 @@ def _t(user_id: int, key: str, **kw) -> str:
         "change_num": "🔄 Change Number",
         "change_country": "🌍 Change Country",
         "otp_group": "👥 OTP Group",
-        "back_main": "🏠 Back to Main",
         "refresh": "🔄 Refresh",
         "start_msg": "🕷️ <b>SpiderAi.V2</b>\n\n📊 Stok: <b>{total}</b>\n🌍 Negara: <b>{countries}</b>\n\nPilih negara di bawah:",
         "new_num_toast": "Nomor baru",
@@ -184,7 +183,6 @@ def _t(user_id: int, key: str, **kw) -> str:
         "change_num": "🔄 Change Number",
         "change_country": "🌍 Change Country",
         "otp_group": "👥 OTP Group",
-        "back_main": "🏠 Back to Main",
         "refresh": "🔄 Refresh",
         "start_msg": "🕷️ <b>SpiderAi.V2</b>\n\n📊 Stock: <b>{total}</b>\n🌍 Countries: <b>{countries}</b>\n\nSelect a country below:",
         "new_num_toast": "New numbers",
@@ -459,15 +457,15 @@ def _extract_rows_and_pages(body: dict, page: int):
         rows = body.get("data")
     elif isinstance(body.get("data"), dict) and isinstance(body["data"].get("data"), list):
         rows = body["data"]["data"]
+    elif isinstance(body.get("numbers"), list):
+        rows = body.get("numbers")
 
     pag = body.get("pagination") or body.get("meta") or {}
     if not isinstance(pag, dict):
         pag = {}
-    curr = int(pag.get("current_page") or pag.get("page") or page)
-    last = int(pag.get("last_page") or pag.get("total_pages") or page)
+    curr = int(pag.get("current_page") or pag.get("page") or body.get("current_page") or page)
+    last = int(pag.get("last_page") or pag.get("total_pages") or body.get("last_page") or max(page + 1, curr))
     return rows, curr, last
-
-
 def _fetch_catalog_from_api():
     global _catalog_refreshing
     if not IVAS_API_KEY:
@@ -478,18 +476,20 @@ def _fetch_catalog_from_api():
     headers = {"Authorization": f"Bearer {IVAS_API_KEY}", "Accept": "application/json"}
     collected = []
     seen_nums = set()
+    max_pages = max(NUMBERS_MAX_PAGES, 12)
 
     try:
-        for page in range(1, NUMBERS_MAX_PAGES + 1):
+        for page in range(1, max_pages + 1):
             r = _api_session.get(
                 f"{IVAS_API_BASE}/numbers",
                 headers=headers,
-                params={"per_page": NUMBERS_PER_PAGE, "page": page},
-                timeout=10,
+                params={"per_page": NUMBERS_PER_PAGE, "limit": NUMBERS_PER_PAGE, "page": page},
+                timeout=12,
             )
             if r.status_code == 429:
                 _log("API-429", f"Numbers page {page} rate limited")
-                break
+                time.sleep(2.5)
+                continue
             r.raise_for_status()
             body = r.json()
             if not isinstance(body, dict):
@@ -500,12 +500,21 @@ def _fetch_catalog_from_api():
             new_on_page = 0
             for row in rows:
                 if isinstance(row, dict):
-                    n = _clean_digits(row.get("number"))
+                    raw_n = (
+                        row.get("number")
+                        or row.get("phone")
+                        or row.get("phone_number")
+                        or row.get("msisdn")
+                        or ""
+                    )
+                    n = _clean_digits(raw_n)
                     if n and n not in seen_nums:
                         seen_nums.add(n)
-                        collected.append(row)
+                        collected.append({"number": n})
                         new_on_page += 1
-            if new_on_page == 0 or curr >= last:
+            if new_on_page == 0:
+                break
+            if page >= last and len(rows) < NUMBERS_PER_PAGE:
                 break
 
         by_region = {}
@@ -558,6 +567,8 @@ def _fetch_numbers_catalog(force: bool = False) -> dict:
     _fetch_catalog_from_api()
     with _state_lock:
         return _filter_catalog_locked(_numbers_cache["by_region"])
+
+
 def _assign_fresh_batch(user_id: int, region_code: str, nums: list, rotate: bool = False):
     global _global_alloc_cursor
     avail = [n for n in nums if n not in _used_numbers]
@@ -619,6 +630,8 @@ def _main_menu_markup(user_id: int, by_region: dict) -> dict:
         rows.append(current_row)
     if not rows:
         rows.append([{"text": _t(user_id, "refresh"), "callback_data": "refresh_reg", "style": "primary"}])
+    if OTP_GROUP_URL:
+        rows.append([{"text": _t(user_id, "otp_group"), "url": OTP_GROUP_URL, "style": "primary"}])
     return {"inline_keyboard": rows}
 
 
@@ -627,18 +640,18 @@ def _numbers_view(user_id: int, region_code: str, force_refresh: bool = False, r
     meta = by_region.get(region_code)
     if not meta or not meta["numbers"]:
         text = _t(user_id, "no_numbers")
-        kb = {
-            "inline_keyboard": [
-                [{"text": _t(user_id, "change_country"), "callback_data": "home", "style": "danger"}]
-            ]
-        }
-        return text, kb
+        kb_rows = [[{"text": _t(user_id, "change_country"), "callback_data": "home", "style": "danger"}]]
+        if OTP_GROUP_URL:
+            kb_rows.append([{"text": _t(user_id, "otp_group"), "url": OTP_GROUP_URL, "style": "primary"}])
+        return text, {"inline_keyboard": kb_rows}
 
     picked = _assign_fresh_batch(user_id, region_code, meta["numbers"], rotate=rotate)
     if not picked:
         text = _t(user_id, "no_numbers")
-        kb = {"inline_keyboard": [[{"text": _t(user_id, "change_country"), "callback_data": "home", "style": "danger"}]]}
-        return text, kb
+        kb_rows = [[{"text": _t(user_id, "change_country"), "callback_data": "home", "style": "danger"}]]
+        if OTP_GROUP_URL:
+            kb_rows.append([{"text": _t(user_id, "otp_group"), "url": OTP_GROUP_URL, "style": "primary"}])
+        return text, {"inline_keyboard": kb_rows}
 
     text = _t(user_id, "assigned_header", flag=meta["flag"], country=meta["country"])
 
@@ -650,9 +663,9 @@ def _numbers_view(user_id: int, region_code: str, force_refresh: bool = False, r
     kb_rows.append([{"text": _t(user_id, "copy_all"), "copy_text": {"text": all_nums_text}, "style": "primary"}])
     kb_rows.append([{"text": _t(user_id, "change_num"), "callback_data": f"chgnum:{region_code}", "style": "success"}])
     kb_rows.append([{"text": _t(user_id, "change_country"), "callback_data": "home", "style": "danger"}])
+    if OTP_GROUP_URL:
+        kb_rows.append([{"text": _t(user_id, "otp_group"), "url": OTP_GROUP_URL, "style": "primary"}])
     return text, {"inline_keyboard": kb_rows}
-
-
 def _handle_command_start(chat_id: int, user_id: int, edit_msg_id=None, bypass_join_cache: bool = False):
     ok, lock_text, lock_kb = _check_force_join(user_id, bypass_cache=bypass_join_cache)
     if not ok:
@@ -694,7 +707,13 @@ def _handle_callback(cb: dict):
 
     answer_callback(cb_id)
 
-    if data in ("home", "refresh_reg"):
+    if data == "home":
+        _trigger_bg_catalog_refresh()
+        _handle_command_start(chat_id, user_id, edit_message_id=msg_id)
+        return
+
+    if data == "refresh_reg":
+        _fetch_numbers_catalog(force=True)
         _handle_command_start(chat_id, user_id, edit_message_id=msg_id)
         return
 
@@ -724,6 +743,7 @@ def _handle_callback(cb: dict):
                 _number_watchers.setdefault(chosen, set()).add(user_id)
         answer_callback(cb_id, _t(user_id, "picked_toast", num=chosen))
         return
+
 
 def _process_update(upd: dict):
     if "callback_query" in upd:
@@ -931,4 +951,4 @@ def index():
 if __name__ == "__main__":
     ensure_workers_started()
     app.run(host="0.0.0.0", port=PORT, debug=False)
-                    
+    
