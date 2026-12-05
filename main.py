@@ -1,7 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
-import json
 import os
 import re
 import threading
@@ -13,11 +12,14 @@ from requests.adapters import HTTPAdapter
 app = Flask(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-TARGET_GROUPS_RAW = os.getenv("TARGET_GROUPS", "-1005842100073").strip()
+TARGET_GROUPS_RAW = os.getenv("TARGET_GROUPS", "").strip()
 IVAS_API_KEY = os.getenv("IVAS_API_KEY", "").strip()
 IVAS_API_BASE = os.getenv("IVAS_API_BASE", "https://www.ivasms.com/api/v1").rstrip("/")
-POLL_INTERVAL = max(6.0, float(os.getenv("POLL_INTERVAL", "7")))
-POLL_PER_PAGE = min(200, max(10, int(os.getenv("POLL_PER_PAGE", "100"))))
+POLL_INTERVAL = max(6.5, float(os.getenv("POLL_INTERVAL", "7")))
+NUMBERS_CACHE_TTL = max(30.0, float(os.getenv("NUMBERS_CACHE_TTL", "120")))
+NUMBERS_PER_PAGE = min(200, max(20, int(os.getenv("NUMBERS_PER_PAGE", "200"))))
+NUMBERS_MAX_PAGES = max(1, min(10, int(os.getenv("NUMBERS_MAX_PAGES", "5"))))
+NUMBERS_SHOWN = max(3, min(10, int(os.getenv("NUMBERS_SHOWN", "5"))))
 PORT = int(os.getenv("PORT", "8080"))
 
 WIB = timezone(timedelta(hours=7))
@@ -84,22 +86,22 @@ APP_INFO = [
 ]
 
 _tg_session = requests.Session()
-_tg_session.mount(
-    "https://",
-    HTTPAdapter(pool_connections=12, pool_maxsize=24, max_retries=0),
-)
+_tg_session.mount("https://", HTTPAdapter(pool_connections=16, pool_maxsize=32, max_retries=0))
 
 _api_session = requests.Session()
-_api_session.mount(
-    "https://",
-    HTTPAdapter(pool_connections=4, pool_maxsize=8, max_retries=0),
-)
+_api_session.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=8, max_retries=0))
 
-_bg_executor = ThreadPoolExecutor(max_workers=12)
-_seen_lock = threading.Lock()
+_bg_executor = ThreadPoolExecutor(max_workers=16)
+
+# State & cache
+_state_lock = threading.Lock()
 _seen_messages = {}
+_numbers_cache = {"ts": 0.0, "by_region": {}}  # region_code -> {"flag":..., "country":..., "range_name":..., "numbers":[...]}
+_user_sessions = {}  # user_id -> {"region": str, "active_number": str, "offset": int}
+_number_watchers = {}  # clean_number -> set[user_id]
 _poller_started = False
 _poller_guard = threading.Lock()
+_tg_offset = 0
 
 
 def _now_wib() -> str:
@@ -108,6 +110,10 @@ def _now_wib() -> str:
 
 def _log(tag: str, msg: str):
     print(f"[{_now_wib()}][{tag}] {msg}", flush=True)
+
+
+def _clean_digits(val: str) -> str:
+    return re.sub(r"\D", "", str(val or ""))
 
 
 def list_groups():
@@ -126,15 +132,12 @@ def list_groups():
 def extract_otp(text: str) -> str:
     if not text:
         return "-"
-
     match_g = re.search(r"\bG-(\d{4,8})\b", text, re.IGNORECASE)
     if match_g:
         return match_g.group(1)
-
     match_dash = re.search(r"\b(\d{3}-\d{3})\b", text)
     if match_dash:
         return match_dash.group(1)
-
     match_code_label = re.search(
         r"(?:code|otp|pin)[^\d]{0,15}(\d{3}[-\s]?\d{3}|\d{4,8})",
         text,
@@ -142,16 +145,14 @@ def extract_otp(text: str) -> str:
     )
     if match_code_label:
         return match_code_label.group(1)
-
     match_digits = re.search(r"\b(\d{4,8})\b", text)
     if match_digits:
         return match_digits.group(1)
-
     return "-"
 
 
 def detect_country_meta(num_str: str):
-    digits = re.sub(r"\D", "", num_str or "")
+    digits = _clean_digits(num_str)
     for code in sorted(COUNTRY_INFO.keys(), key=len, reverse=True):
         if digits.startswith(code):
             return COUNTRY_INFO[code]
@@ -161,44 +162,29 @@ def detect_country_meta(num_str: str):
 def detect_app_meta(sms_text: str, sender: str = ""):
     bracket_match = re.search(r"\[([^\[\]]{2,25})\]", sms_text or "")
     haystack = f"{bracket_match.group(1) if bracket_match else ''} {sender} {sms_text}".lower()
-
     for keywords, icon, tag in APP_INFO:
         if any(re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", haystack) for kw in keywords):
             return icon, tag
-
     if bracket_match:
         raw_tag = re.sub(r"[^A-Za-z0-9]", "", bracket_match.group(1)).upper()[:6]
         if raw_tag:
             return "📱", raw_tag
-
     if sender:
         clean_sender = re.sub(r"[^A-Za-z0-9]", "", sender).upper()[:6]
         if clean_sender:
             return "📩", clean_sender
-
     return "📩", "SMS"
 
 
-def build_otp_message(
-    otp: str,
-    svc: dict,
-    flag: str,
-    country: str,
-    region_code: str,
-    masked_num: str,
-    sms_text: str = "",
-) -> str:
-    raw_num = re.sub(r"\D", "", str(masked_num))
-
+def build_otp_message(otp: str, sender: str, flag: str, region_code: str, num_str: str, sms_text: str) -> str:
+    raw_num = _clean_digits(num_str)
     if len(raw_num) >= 8:
         phone_formatted = f"<b>{raw_num[:4]}•🕷️•{raw_num[-4:]}</b>"
     else:
         phone_formatted = f"<b>{raw_num}</b>"
-
     prefix = raw_num[:6] if len(raw_num) >= 6 else raw_num
-    clean_sms = sms_text.replace("<#>", "").strip()
-    app_icon, app_tag = detect_app_meta(clean_sms, str((svc or {}).get("sender", "")))
-
+    clean_sms = (sms_text or "").replace("<#>", "").strip()
+    app_icon, app_tag = detect_app_meta(clean_sms, sender)
     return (
         f"¤ {flag} <b>{region_code}</b> • {app_icon} <b>{app_tag}</b> ¤ {phone_formatted} ¤\n"
         f"<b>Prefix:</b> <tg-spoiler>{prefix}</tg-spoiler>\n"
@@ -206,10 +192,38 @@ def build_otp_message(
     )
 
 
-def _tg_post(chat_id, text, reply_markup=None, retries=2):
+def _tg_call(method: str, payload: dict, timeout: int = 8):
     if not BOT_TOKEN:
-        _log("TG-ERR", "BOT_TOKEN kosong")
-        return False
+        return None
+    try:
+        r = _tg_session.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", json=payload, timeout=timeout)
+        data = r.json()
+        if data.get("ok"):
+            return data.get("result")
+        if r.status_code == 429:
+            wait = min(float(data.get("parameters", {}).get("retry_after", 1.5)), 2.0)
+            time.sleep(wait)
+        else:
+            _log("TG-ERR", f"{method}: {data.get('description', '?')}")
+    except Exception as e:
+        _log("TG-ERR", f"{method}: {e}")
+    return None
+
+
+def send_tg_message(chat_id, text: str, reply_markup=None, edit_message_id=None):
+    if edit_message_id:
+        payload = {
+            "chat_id": chat_id,
+            "message_id": edit_message_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        res = _tg_call("editMessageText", payload)
+        if res is not None:
+            return res
 
     payload = {
         "chat_id": chat_id,
@@ -219,214 +233,373 @@ def _tg_post(chat_id, text, reply_markup=None, retries=2):
     }
     if reply_markup:
         payload["reply_markup"] = reply_markup
-
-    for attempt in range(retries):
-        try:
-            r = _tg_session.post(
-                f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                json=payload,
-                timeout=6,
-            )
-            data = r.json()
-            if data.get("ok"):
-                return True
-            if r.status_code == 429:
-                wait = min(float(data.get("parameters", {}).get("retry_after", 1.5)), 2.0)
-                _log("TG-429", f"chat {chat_id} sleep {wait:.1f}s")
-                time.sleep(wait)
-                continue
-            _log("TG-ERR", f"chat {chat_id}: {data.get('description', '?')}")
-            return False
-        except Exception as e:
-            if attempt == retries - 1:
-                _log("TG-ERR", f"chat {chat_id}: {e}")
-            else:
-                time.sleep(0.5)
-    return False
+    return _tg_call("sendMessage", payload)
 
 
-def tg_send_otp(otp: str, msg_text: str):
-    kb = {
-        "inline_keyboard": [
-            [
-                {
-                    "text": f"📩 {otp}",
-                    "copy_text": {
-                        "text": otp
-                    },
-                    "style": "primary",
-                }
-            ],
-            [
-                {
-                    "text": "📁 All Files",
-                    "url": "https://t.me/matchaappp",
-                    "style": "success",
-                }
-            ],
-        ]
-    }
+def answer_callback(callback_id: str, text: str = ""):
+    if not callback_id:
+        return
+    _tg_call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:180], "show_alert": False}, timeout=5)
 
-    targets = list_groups()
+
+def _fetch_numbers_catalog(force: bool = False) -> dict:
+    now = time.monotonic()
+    with _state_lock:
+        if not force and _numbers_cache["by_region"] and (now - _numbers_cache["ts"]) < NUMBERS_CACHE_TTL:
+            return _numbers_cache["by_region"]
+
+    if not IVAS_API_KEY:
+        return _numbers_cache["by_region"]
+
+    headers = {"Authorization": f"Bearer {IVAS_API_KEY}", "Accept": "application/json"}
+    collected = []
+
+    for page in range(1, NUMBERS_MAX_PAGES + 1):
+        r = _api_session.get(
+            f"{IVAS_API_BASE}/numbers",
+            headers=headers,
+            params={"per_page": NUMBERS_PER_PAGE, "page": page},
+            timeout=15,
+        )
+        if r.status_code == 429:
+            _log("API-429", "Numbers endpoint rate limited")
+            break
+        r.raise_for_status()
+        body = r.json()
+        if not isinstance(body, dict) or not body.get("success"):
+            break
+        rows = body.get("data") or []
+        if not isinstance(rows, list) or not rows:
+            break
+        collected.extend(rows)
+        pag = body.get("pagination") or {}
+        if int(pag.get("current_page", page)) >= int(pag.get("last_page", page)):
+            break
+
+    by_region = {}
+    for row in collected:
+        if not isinstance(row, dict):
+            continue
+        num = _clean_digits(row.get("number"))
+        if not num:
+            continue
+        flag, country, region_code = detect_country_meta(num)
+        rname = str(row.get("range_name") or country).strip()
+        entry = by_region.setdefault(
+            region_code,
+            {"flag": flag, "country": country, "range_name": rname, "numbers": []},
+        )
+        if num not in entry["numbers"]:
+            entry["numbers"].append(num)
+
+    with _state_lock:
+        if by_region:
+            _numbers_cache["by_region"] = by_region
+            _numbers_cache["ts"] = now
+        return _numbers_cache["by_region"]
+
+
+def _main_menu_markup(by_region: dict) -> dict:
+    rows = []
+    current_row = []
+    for code, meta in sorted(by_region.items(), key=lambda x: x[1]["country"]):
+        label = f"{meta['flag']} {meta['country']} ({len(meta['numbers'])})"
+        current_row.append({"text": label, "callback_data": f"reg:{code}"})
+        if len(current_row) == 2:
+            rows.append(current_row)
+            current_row = []
+    if current_row:
+        rows.append(current_row)
+    if not rows:
+        rows.append([{"text": "🔄 Refresh Numbers", "callback_data": "refresh_reg"}])
+    return {"inline_keyboard": rows}
+
+
+def _numbers_view(user_id: int, region_code: str, force_refresh: bool = False):
+    by_region = _fetch_numbers_catalog(force=force_refresh)
+    meta = by_region.get(region_code)
+    if not meta or not meta["numbers"]:
+        text = (
+            "⚠️ <b>Nomor tidak ditemukan</b>\n"
+            "Belum ada nomor aktif untuk negara ini atau API sedang limit."
+        )
+        kb = {"inline_keyboard": [[{"text": "🏠 Back to Main", "callback_data": "home"}]]}
+        return text, kb
+
+    nums = meta["numbers"]
+    with _state_lock:
+        sess = _user_sessions.setdefault(user_id, {"region": region_code, "active_number": "", "offset": 0})
+        sess["region"] = region_code
+        offset = sess.get("offset", 0) % len(nums)
+        sess["offset"] = offset
+        active = sess.get("active_number", "")
+
+    picked = []
+    for i in range(min(NUMBERS_SHOWN, len(nums))):
+        picked.append(nums[(offset + i) % len(nums)])
+
+    active_line = f"\n🎯 <b>Dipantau:</b> <code>+{active}</code>" if active else ""
+    text = (
+        f"✅ <b>Nomor Berhasil Diambil</b>\n\n"
+        f"🌍 <b>Negara:</b> {meta['country']} {meta['flag']}\n"
+        f"📦 <b>Range:</b> <code>{meta['range_name']}</code>\n"
+        f"⚡ <b>Pengiriman OTP:</b> Otomatis{active_line}\n\n"
+        f"🔔 <b>Menunggu OTP...</b> Klik nomor di bawah untuk memantau OTP-nya."
+    )
+
+    kb_rows = []
+    for n in picked:
+        mark = "🟢 " if n == active else "📋 "
+        kb_rows.append([{"text": f"{mark}+{n}", "callback_data": f"pick:{region_code}:{n}"}])
+
+    kb_rows.append([{"text": "🔄 Change Number", "callback_data": f"chgnum:{region_code}"}])
+    kb_rows.append([{"text": "🌍 Change Country", "callback_data": "home"}])
+    kb_rows.append([{"text": "🏠 Back to Main", "callback_data": "home"}])
+    return text, {"inline_keyboard": kb_rows}
+
+
+def _handle_command_start(chat_id: int, user_id: int, edit_msg_id=None):
+    by_region = _fetch_numbers_catalog(force=False)
+    total_nums = sum(len(v["numbers"]) for v in by_region.values())
+    text = (
+        f"🕷️ <b>SPDRMT OTP BOT</b>\n\n"
+        f"📊 Total Nomor Tersedia: <b>{total_nums}</b>\n"
+        f"🌍 Negara Aktif: <b>{len(by_region)}</b>\n\n"
+        f"Silakan pilih negara di bawah untuk mengambil nomor & menerima OTP otomatis:"
+    )
+    send_tg_message(chat_id, text, reply_markup=_main_menu_markup(by_region), edit_message_id=edit_msg_id)
+
+
+def _handle_callback(cb: dict):
+    cb_id = cb.get("id", "")
+    user = cb.get("from") or {}
+    user_id = int(user.get("id") or 0)
+    msg = cb.get("message") or {}
+    chat = msg.get("chat") or {}
+    chat_id = int(chat.get("id") or user_id)
+    msg_id = msg.get("message_id")
+    data = str(cb.get("data") or "")
+
+    if data in ("home", "refresh_reg"):
+        answer_callback(cb_id)
+        _handle_command_start(chat_id, user_id, edit_msg_id=msg_id)
+        return
+
+    if data.startswith("reg:"):
+        region_code = data.split(":", 1)[1]
+        with _state_lock:
+            sess = _user_sessions.setdefault(user_id, {"region": region_code, "active_number": "", "offset": 0})
+            sess["region"] = region_code
+            sess["offset"] = 0
+        answer_callback(cb_id)
+        text, kb = _numbers_view(user_id, region_code)
+        send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
+        return
+
+    if data.startswith("chgnum:"):
+        region_code = data.split(":", 1)[1]
+        by_region = _fetch_numbers_catalog(force=False)
+        nums = (by_region.get(region_code) or {}).get("numbers") or []
+        with _state_lock:
+            sess = _user_sessions.setdefault(user_id, {"region": region_code, "active_number": "", "offset": 0})
+            if nums:
+                sess["offset"] = (sess.get("offset", 0) + NUMBERS_SHOWN) % len(nums)
+        answer_callback(cb_id, "Nomor diganti")
+        text, kb = _numbers_view(user_id, region_code)
+        send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
+        return
+
+    if data.startswith("pick:"):
+        parts = data.split(":", 2)
+        region_code = parts[1] if len(parts) > 1 else ""
+        chosen = _clean_digits(parts[2] if len(parts) > 2 else "")
+        with _state_lock:
+            sess = _user_sessions.setdefault(user_id, {"region": region_code, "active_number": chosen, "offset": 0})
+            old_num = sess.get("active_number", "")
+            if old_num and old_num in _number_watchers:
+                _number_watchers[old_num].discard(user_id)
+            sess["active_number"] = chosen
+            if chosen:
+                _number_watchers.setdefault(chosen, set()).add(user_id)
+        answer_callback(cb_id, f"Memantau +{chosen}")
+        text, kb = _numbers_view(user_id, region_code or sess.get("region", ""))
+        send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
+        return
+
+    answer_callback(cb_id)
+
+
+def _process_update(upd: dict):
+    if "callback_query" in upd:
+        _handle_callback(upd["callback_query"])
+        return
+
+    msg = upd.get("message") or {}
+    text = str(msg.get("text") or "").strip()
+    chat = msg.get("chat") or {}
+    user = msg.get("from") or {}
+    chat_id = int(chat.get("id") or 0)
+    user_id = int(user.get("id") or chat_id)
+
+    if chat.get("type") == "private" and text.startswith("/start"):
+        _handle_command_start(chat_id, user_id)
+
+
+def _route_otp_to_targets(otp: str, msg_text: str, recipient: str):
+    clean_num = _clean_digits(recipient)
+    with _state_lock:
+        watchers = list(_number_watchers.get(clean_num) or [])
+
+    targets = []
+    if watchers:
+        targets.extend(watchers)
+    else:
+        targets.extend(list_groups())
+
     if not targets:
         return
 
-    if len(targets) == 1:
-        _tg_post(targets[0], msg_text, reply_markup=kb)
-    else:
-        for cid in targets:
-            _bg_executor.submit(_tg_post, cid, msg_text, kb)
+    kb = {
+        "inline_keyboard": [
+            [{"text": f"📩 OTP: {otp}", "callback_data": f"noop:{otp}"}],
+            [{"text": "📁 All Files", "url": "https://t.me/matchaappp"}],
+        ]
+    }
+
+    for cid in targets:
+        _bg_executor.submit(send_tg_message, cid, msg_text, kb)
 
 
 def _message_fingerprint(m: dict) -> str:
-    raw = (
-        f"{m.get('received_at', '')}|"
-        f"{m.get('number', '')}|"
-        f"{m.get('source', '')}|"
-        f"{m.get('message', '')}"
-    )
+    raw = f"{m.get('received_at', '')}|{m.get('number', '')}|{m.get('source', '')}|{m.get('message', '')}"
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
 def _mark_and_check_seen(fp: str, now_ts: float) -> bool:
-    """Return True kalau sudah pernah diproses, False kalau baru."""
-    with _seen_lock:
+    with _state_lock:
         if fp in _seen_messages:
             return True
         _seen_messages[fp] = now_ts
-        cutoff = now_ts - (2 * 86400)
-        if len(_seen_messages) > 5000:
-            stale = [k for k, ts in _seen_messages.items() if ts < cutoff]
-            for k in stale:
+        if len(_seen_messages) > 6000:
+            cutoff = now_ts - (2 * 86400)
+            for k, ts in [item for item in _seen_messages.items() if item[1] < cutoff]:
                 del _seen_messages[k]
         return False
 
 
 def _fetch_messages_once():
     if not IVAS_API_KEY:
-        _log("API-WARN", "IVAS_API_KEY belum di-set di environment variables")
+        _log("API-WARN", "IVAS_API_KEY belum di-set")
         return []
-
     start_date = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
-    url = f"{IVAS_API_BASE}/messages"
-    headers = {
-        "Authorization": f"Bearer {IVAS_API_KEY}",
-        "Accept": "application/json",
-    }
-    params = {
-        "per_page": POLL_PER_PAGE,
-        "start_date": start_date,
-    }
-
-    r = _api_session.get(url, headers=headers, params=params, timeout=15)
-
+    r = _api_session.get(
+        f"{IVAS_API_BASE}/messages",
+        headers={"Authorization": f"Bearer {IVAS_API_KEY}", "Accept": "application/json"},
+        params={"per_page": 200, "start_date": start_date},
+        timeout=15,
+    )
     if r.status_code == 429:
-        retry_after = 10.0
+        retry_after = 12.0
         try:
             body = r.json()
             retry_after = float(
                 body.get("retry_after")
                 or body.get("error", {}).get("retry_after")
                 or r.headers.get("Retry-After")
-                or 10.0
+                or 12.0
             )
         except Exception:
             pass
-        _log("API-429", f"Rate limit hit, sleep {retry_after:.1f}s")
-        time.sleep(min(max(retry_after, 5.0), 60.0))
+        _log("API-429", f"Sleep {retry_after:.1f}s")
+        time.sleep(min(max(retry_after, 6.0), 60.0))
         return []
-
     r.raise_for_status()
     payload = r.json()
     if not isinstance(payload, dict) or not payload.get("success"):
-        _log("API-ERR", f"Unexpected response: {str(payload)[:200]}")
         return []
-
     data = payload.get("data")
     return data if isinstance(data, list) else []
 
 
-def _poll_loop(seed_existing: bool = True):
-    _log("POLL", f"Started API poller (interval={POLL_INTERVAL}s, per_page={POLL_PER_PAGE})")
-    first_run = seed_existing
+def _tg_updates_loop():
+    global _tg_offset
+    while True:
+        if not BOT_TOKEN:
+            time.sleep(5)
+            continue
+        try:
+            r = _tg_session.get(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates",
+                params={"offset": _tg_offset, "timeout": 20, "allowed_updates": '["message","callback_query"]'},
+                timeout=26,
+            )
+            data = r.json()
+            if data.get("ok"):
+                for upd in data.get("result") or []:
+                    _tg_offset = int(upd["update_id"]) + 1
+                    _bg_executor.submit(_process_update, upd)
+        except Exception as e:
+            _log("TG-UPD-ERR", f"{e}")
+            time.sleep(3)
 
+
+def _otp_poll_loop(seed_existing: bool = True):
+    _log("POLL", f"Started OTP poller (interval={POLL_INTERVAL}s)")
+    first_run = seed_existing
     while True:
         sleep_for = POLL_INTERVAL
         t0 = time.monotonic()
         try:
             items = _fetch_messages_once()
             now_ts = time.time()
-
             if first_run:
-                # Tandai pesan lama saat start biar gak spam OTP lama ke grup
                 seeded = 0
                 for m in items:
-                    if isinstance(m, dict):
-                        fp = _message_fingerprint(m)
-                        if not _mark_and_check_seen(fp, now_ts):
-                            seeded += 1
-                _log("POLL", f"Seeded {seeded} existing messages on startup")
+                    if isinstance(m, dict) and not _mark_and_check_seen(_message_fingerprint(m), now_ts):
+                        seeded += 1
+                _log("POLL", f"Seeded {seeded} messages")
                 first_run = False
             else:
-                new_count = 0
-                for m in reversed(items):
+                   for m in reversed(items):
                     if not isinstance(m, dict):
                         continue
                     fp = _message_fingerprint(m)
                     if _mark_and_check_seen(fp, now_ts):
                         continue
-
-                    new_count += 1
                     sender = str(m.get("source") or "-").strip()
                     recipient = str(m.get("number") or "-").strip()
                     sms_text = str(m.get("message") or "").strip()
-
                     otp = extract_otp(sms_text)
-                    flag, country, region_code = detect_country_meta(recipient)
+                    flag, _, region_code = detect_country_meta(recipient)
                     _log("OTP-IN", f"num={recipient} code={region_code} otp={otp}")
-
-                    msg_text = build_otp_message(
-                        otp=otp,
-                        svc={"sender": sender},
-                        flag=flag,
-                        country=country,
-                        region_code=region_code,
-                        masked_num=recipient,
-                        sms_text=sms_text,
-                    )
-                    _bg_executor.submit(tg_send_otp, otp, msg_text)
-
-                if new_count:
-                    _log("POLL", f"Dispatched {new_count} new message(s)")
-
+                    msg_text = build_otp_message(otp, sender, flag, region_code, recipient, sms_text)
+                    _route_otp_to_targets(otp, msg_text, recipient)
         except Exception as e:
             _log("POLL-ERR", f"{e}")
             sleep_for = max(POLL_INTERVAL, 8.0)
 
         elapsed = time.monotonic() - t0
-        remaining = max(0.5, sleep_for - elapsed)
-        time.sleep(remaining)
+        time.sleep(max(0.5, sleep_for - elapsed))
 
 
-def ensure_poller_started():
+def ensure_workers_started():
     global _poller_started
     with _poller_guard:
         if not _poller_started:
-            t = threading.Thread(target=_poll_loop, kwargs={"seed_existing": True}, daemon=True)
-            t.start()
+            threading.Thread(target=_otp_poll_loop, kwargs={"seed_existing": True}, daemon=True).start()
+            threading.Thread(target=_tg_updates_loop, daemon=True).start()
             _poller_started = True
 
 
-ensure_poller_started()
+ensure_workers_started()
 
 
 @app.route("/", methods=["GET"])
 def index():
-    ensure_poller_started()
-    return jsonify({"status": "ok", "service": "SpdrV2", "mode": "api_polling"}), 200
+    ensure_workers_started()
+    return jsonify({"status": "ok", "service": "SpdrV2", "mode": "api_bot"}), 200
 
 
 if __name__ == "__main__":
-    ensure_poller_started()
+    ensure_workers_started()
     app.run(host="0.0.0.0", port=PORT, debug=False)
-        
