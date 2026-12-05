@@ -180,16 +180,38 @@ def detect_app_meta(sms_text: str, sender: str = ""):
     return "📩", "SMS"
 
 
-def build_otp_message(otp: str, sender: str, flag: str, region_code: str, num_str: str, sms_text: str) -> str:
-    raw_num = _clean_digits(num_str)
-    phone_formatted = f"<b>{raw_num[:4]}•🕷️•{raw_num[-4:]}</b>" if len(raw_num) >= 8 else f"<b>{raw_num}</b>"
+def build_otp_message(
+    otp: str,
+    svc: dict,
+    flag: str,
+    country: str,
+    region_code: str,
+    masked_num: str,
+    sms_text: str = "",
+) -> str:
+    raw_num = _clean_digits(masked_num)
+    if len(raw_num) >= 8:
+        phone_formatted = f"<b>{raw_num[:4]}•🕷️•{raw_num[-4:]}</b>"
+    else:
+        phone_formatted = f"<b>{raw_num}</b>"
+
     prefix = raw_num[:6] if len(raw_num) >= 6 else raw_num
     clean_sms = (sms_text or "").replace("<#>", "").strip()
-    app_icon, app_tag = detect_app_meta(clean_sms, sender)
+
     return (
-        f"¤ {flag} <b>{region_code}</b> • {app_icon} <b>{app_tag}</b> ¤ {phone_formatted} ¤\n"
+        f"¤ {flag} <b>{region_code}</b> ¤ {phone_formatted} ¤\n"
         f"<b>Prefix:</b> <tg-spoiler>{prefix}</tg-spoiler>\n"
         f"<blockquote>{clean_sms}</blockquote>"
+    )
+
+
+def build_bot_simple_otp_message(otp: str, sender: str, flag: str, region_code: str, num_str: str, sms_text: str) -> str:
+    raw_num = _clean_digits(num_str)
+    clean_sms = (sms_text or "").replace("<#>", "").strip()
+    app_icon, _ = detect_app_meta(clean_sms, sender)
+    return (
+        f"{app_icon} #{region_code} {flag} <code>{raw_num}</code>\n"
+        f"🔑 OTP: <code>{otp}</code>"
     )
 
 
@@ -495,23 +517,56 @@ def _process_update(upd: dict):
 
 def _route_otp_to_targets(otp: str, sender: str, flag: str, region_code: str, recipient: str, sms_text: str):
     clean_num = _clean_digits(recipient)
-    msg_body = build_otp_message(otp, sender, flag, region_code, recipient, sms_text)
+    _, country, _ = detect_country_meta(clean_num)
+    app_icon, app_tag = detect_app_meta(sms_text, sender)
+    svc = {"icon": app_icon, "tag": app_tag, "sender": sender}
 
-    rows = [[{"text": f"📋 {otp}", "callback_data": f"noop:{otp}"}]]
+    group_msg_body = build_otp_message(otp, svc, flag, country, region_code, recipient, sms_text)
+    bot_msg_body = build_bot_simple_otp_message(otp, sender, flag, region_code, recipient, sms_text)
+
+    group_rows = [
+        [
+            {
+                "text": f"📩 {otp}",
+                "copy_text": {"text": otp},
+                "style": "primary",
+            }
+        ]
+    ]
     if ALL_FILES_URL:
-        rows.append([{"text": "📁 All Files", "url": ALL_FILES_URL}])
-    kb = {"inline_keyboard": rows}
+        group_rows.append(
+            [
+                {
+                    "text": "📁 All Files",
+                    "url": ALL_FILES_URL,
+                    "style": "success",
+                }
+            ]
+        )
+    group_kb = {"inline_keyboard": group_rows}
+
+    bot_kb = {
+        "inline_keyboard": [
+            [
+                {
+                    "text": f"📩 {otp}",
+                    "copy_text": {"text": otp},
+                    "style": "primary",
+                }
+            ]
+        ]
+    }
 
     with _state_lock:
         user_targets = list(_known_users)
 
-    targets = list_groups()
-    for uid in user_targets:
-        if uid not in targets:
-            targets.append(uid)
+    group_ids = set(list_groups())
+    for gid in group_ids:
+        _bg_executor.submit(send_tg_message, gid, group_msg_body, group_kb)
 
-    for cid in targets:
-        _bg_executor.submit(send_tg_message, cid, msg_body, kb)
+    for uid in user_targets:
+        if uid not in group_ids:
+            _bg_executor.submit(send_tg_message, uid, bot_msg_body, bot_kb)
 
     _record_otp_and_burn_if_needed(clean_num)
 
