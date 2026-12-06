@@ -119,8 +119,8 @@ _bg_executor = ThreadPoolExecutor(max_workers=16)
 
 _state_lock = threading.Lock()
 _seen_messages = {}
-_manual_catalog = {}  # cat_id -> {"id": str, "label": str, "flag": str, "numbers": list[str]}
-_admin_states = {}    # user_id -> {"action": str, "cat_id": str, "label": str, "flag": str}
+_manual_catalog = {}
+_admin_states = {}
 _join_cache = {}
 _user_sessions = {}
 _user_langs = {}
@@ -155,8 +155,7 @@ def _admin_ids() -> set:
 
 
 def _is_admin(user_id: int) -> bool:
-    admins = _admin_ids()
-    return bool(user_id and user_id in admins)
+    return bool(user_id and user_id in _admin_ids())
 
 
 def _slugify_cat_id(label: str) -> str:
@@ -792,8 +791,6 @@ def _handle_admin_text_input(chat_id: int, user_id: int, text: str) -> bool:
         return True
 
     return False
-
-
 def _handle_command_start(chat_id: int, user_id: int, edit_msg_id=None, bypass_join_cache: bool = False):
     ok, lock_text, lock_kb = _check_force_join(user_id, bypass_cache=bypass_join_cache)
     if not ok:
@@ -1139,13 +1136,6 @@ def _otp_poll_loop(seed_existing: bool = True):
                     fp = _message_fingerprint(m)
                     if _mark_and_check_seen(fp, now_ts):
                         continue
-            else:
-                for m in reversed(items):
-                    if not isinstance(m, dict):
-                        continue
-                    fp = _message_fingerprint(m)
-                    if _mark_and_check_seen(fp, now_ts):
-                        continue
                     sender = str(m.get("source") or "-").strip()
                     recipient = str(m.get("number") or "-").strip()
                     sms_text = str(m.get("message") or "").strip()
@@ -1183,4 +1173,3 @@ def index():
 if __name__ == "__main__":
     ensure_workers_started()
     app.run(host="0.0.0.0", port=PORT, debug=False)
-        
