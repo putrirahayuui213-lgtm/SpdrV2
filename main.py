@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import os
 import re
 import threading
@@ -13,6 +14,7 @@ app = Flask(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 TARGET_GROUPS_RAW = os.getenv("TARGET_GROUPS", "").strip()
+ADMIN_IDS_RAW = os.getenv("ADMIN_IDS", "").strip()
 IVAS_API_KEY = os.getenv("IVAS_API_KEY", "").strip()
 IVAS_API_BASE = os.getenv("IVAS_API_BASE", "https://www.ivasms.com/api/v1").rstrip("/")
 OTP_GROUP_URL = os.getenv("OTP_GROUP_URL", "https://t.me/+js1I9WYaFAQ1YjQ9").strip()
@@ -23,13 +25,10 @@ REQUIRED_CHANNEL_ID_RAW = os.getenv("REQUIRED_CHANNEL_ID", "").strip()
 REQUIRED_GROUP_URL = os.getenv("REQUIRED_GROUP_URL", OTP_GROUP_URL).strip()
 REQUIRED_CHANNEL_URL = os.getenv("REQUIRED_CHANNEL_URL", ALL_FILES_URL).strip()
 
-POLL_INTERVAL = max(6.5, float(os.getenv("POLL_INTERVAL", "10")))
-NUMBERS_CACHE_TTL = max(25.0, float(os.getenv("NUMBERS_CACHE_TTL", "90")))
-NUMBERS_PER_PAGE = min(500, max(100, int(os.getenv("NUMBERS_PER_PAGE", "200"))))
-NUMBERS_MAX_PAGES = max(1, min(15, int(os.getenv("NUMBERS_MAX_PAGES", "10"))))
-NUMBERS_BATCH_PAGES = max(1, min(4, int(os.getenv("NUMBERS_BATCH_PAGES", "2"))))
+CATALOG_FILE = os.getenv("CATALOG_FILE", "catalog_data.json").strip()
+POLL_INTERVAL = max(6.5, float(os.getenv("POLL_INTERVAL", "9.0")))
 NUMBERS_SHOWN = max(3, min(10, int(os.getenv("NUMBERS_SHOWN", "6"))))
-OTP_BURN_AFTER = max(1, int(os.getenv("OTP_BURN_AFTER", "2")))
+OTP_BURN_AFTER = max(0, int(os.getenv("OTP_BURN_AFTER", "0")))
 JOIN_CACHE_TTL = 10.0
 PORT = int(os.getenv("PORT", "8080"))
 
@@ -96,6 +95,7 @@ COUNTRY_INFO = {
 }
 
 APP_INFO = [
+    (("spotify",), "💚", "SPOTIFY"),
     (("tiktok",), "🎵", "TT"),
     (("whatsapp", "wa"), "💬", "WA"),
     (("instagram", "ig"), "📸", "IG"),
@@ -118,15 +118,9 @@ _api_session.mount("https://", HTTPAdapter(pool_connections=4, pool_maxsize=8, m
 _bg_executor = ThreadPoolExecutor(max_workers=16)
 
 _state_lock = threading.Lock()
-_catalog_refresh_lock = threading.Lock()
-_catalog_refreshing = False
 _seen_messages = {}
-_numbers_cache = {
-    "ts": 0.0,
-    "by_region": {},
-    "seen_all": set(),
-    "next_page": 1,
-}
+_manual_catalog = {}  # cat_id -> {"id": str, "label": str, "flag": str, "numbers": list[str]}
+_admin_states = {}    # user_id -> {"action": str, "cat_id": str, "label": str, "flag": str}
 _join_cache = {}
 _user_sessions = {}
 _user_langs = {}
@@ -151,6 +145,78 @@ def _clean_digits(val: str) -> str:
     return re.sub(r"\D", "", str(val or ""))
 
 
+def _admin_ids() -> set:
+    out = set()
+    for part in ADMIN_IDS_RAW.split(","):
+        p = part.strip()
+        if p.isdigit():
+            out.add(int(p))
+    return out
+
+
+def _is_admin(user_id: int) -> bool:
+    admins = _admin_ids()
+    return bool(user_id and user_id in admins)
+
+
+def _slugify_cat_id(label: str) -> str:
+    base = re.sub(r"[^a-z0-9]+", "_", (label or "").strip().lower()).strip("_")
+    if not base:
+        base = f"cat_{int(time.time())}"
+    return base[:28]
+
+
+def _guess_flag_from_label_or_numbers(label: str, numbers: list) -> str:
+    low = (label or "").lower()
+    for _, (flag, cname, rcode) in COUNTRY_INFO.items():
+        if cname.lower() in low or re.search(rf"\b{re.escape(rcode.lower())}\b", low):
+            return flag
+    if numbers:
+        flag, _, _ = detect_country_meta(numbers[0])
+        if flag != "🌐":
+            return flag
+    return "📱"
+
+
+def _save_catalog_locked():
+    try:
+        parent = os.path.dirname(CATALOG_FILE)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(CATALOG_FILE, "w", encoding="utf-8") as f:
+            json.dump(_manual_catalog, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        _log("CAT-SAVE-ERR", f"{e}")
+
+
+def _load_catalog():
+    global _manual_catalog
+    if not os.path.exists(CATALOG_FILE):
+        return
+    try:
+        with open(CATALOG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            cleaned = {}
+            for cid, item in data.items():
+                if not isinstance(item, dict):
+                    continue
+                nums = []
+                for n in item.get("numbers") or []:
+                    d = _clean_digits(n)
+                    if d and d not in nums:
+                        nums.append(d)
+                cleaned[str(cid)] = {
+                    "id": str(cid),
+                    "label": str(item.get("label") or cid).strip(),
+                    "flag": str(item.get("flag") or "📱").strip(),
+                    "numbers": nums,
+                }
+            with _state_lock:
+                _manual_catalog = cleaned
+            _log("CAT", f"Loaded {len(cleaned)} categories from {CATALOG_FILE}")
+    except Exception as e:
+        _log("CAT-LOAD-ERR", f"{e}")
 def _set_user_lang(user_id: int, lang_code: str):
     if not user_id:
         return
@@ -175,17 +241,15 @@ def _t(user_id: int, key: str, **kw) -> str:
         "check_join": "✅ Sudah Join, Cek Lagi",
         "not_joined_toast": "Belum join grup/channel!",
         "force_join_toast": "Wajib join grup & channel dulu!",
-        "verified_toast": "Terverifikasi!",
-        "no_numbers": "⚠️ <b>Nomor sedang habis</b>",
-        "assigned_header": "📱 <b>Nomor Berhasil Didapatkan</b>\n\n🌍 <b>Negara:</b> {country} {flag}\n⚡ <b>Pengiriman OTP:</b> Otomatis\n\n🔔 <b>Menunggu OTP...</b> Kode akan langsung dikirim ke chat ini setelah diterima.",
+        "no_numbers": "⚠️ <b>Nomor di kategori ini sedang habis</b>",
+        "assigned_header": "📱 <b>Nomor Berhasil Didapatkan</b>\n\n🏷️ <b>Kategori:</b> {flag} {country}\n⚡ <b>Pengiriman OTP:</b> Otomatis\n\n🔔 <b>Menunggu OTP...</b> Klik nomor di bawah untuk menyalin, kode OTP akan langsung masuk ke chat ini.",
         "copy_all": "📋 Copy All Numbers",
         "change_num": "🔄 Change Number",
         "change_country": "🌍 Change Country",
         "otp_group": "👥 OTP Group",
         "refresh": "🔄 Refresh",
-        "start_msg": "🕷️ <b>SpiderAi.V2</b>\n\n📊 Stok: <b>{total}</b>\n🌍 Negara: <b>{countries}</b>\n\nPilih negara di bawah:",
-        "new_num_toast": "Nomor baru",
-        "picked_toast": "Dipilih +{num}",
+        "start_msg": "🕷️ <b>SpiderAi.V2</b>\n\n📊 Stok: <b>{total}</b>\n🏷️ Kategori: <b>{countries}</b>\n\nPilih negara / layanan di bawah:",
+        "empty_stock": "🕷️ <b>SpiderAi.V2</b>\n\n⚠️ Stok nomor belum ditambahkan oleh Admin.",
     }
     en_map = {
         "lock_title": "🔒 <b>Access Locked</b>\n",
@@ -195,17 +259,15 @@ def _t(user_id: int, key: str, **kw) -> str:
         "check_join": "✅ Joined, Check Again",
         "not_joined_toast": "Not joined yet!",
         "force_join_toast": "Join group & channel first!",
-        "verified_toast": "Verified!",
-        "no_numbers": "⚠️ <b>Out of numbers</b>",
-        "assigned_header": "📱 <b>Number Assigned</b>\n\n🌍 <b>Country:</b> {country} {flag}\n⚡ <b>OTP Delivery:</b> Automatic\n\n🔔 <b>Waiting for OTP...</b> Codes will be sent straight to this chat once received.",
+        "no_numbers": "⚠️ <b>No numbers left in this category</b>",
+        "assigned_header": "📱 <b>Number Assigned</b>\n\n🏷️ <b>Category:</b> {flag} {country}\n⚡ <b>OTP Delivery:</b> Automatic\n\n🔔 <b>Waiting for OTP...</b> Tap a number below to copy, OTP codes will arrive here automatically.",
         "copy_all": "📋 Copy All Numbers",
         "change_num": "🔄 Change Number",
         "change_country": "🌍 Change Country",
         "otp_group": "👥 OTP Group",
         "refresh": "🔄 Refresh",
-        "start_msg": "🕷️ <b>SpiderAi.V2</b>\n\n📊 Stock: <b>{total}</b>\n🌍 Countries: <b>{countries}</b>\n\nSelect a country below:",
-        "new_num_toast": "New numbers",
-        "picked_toast": "Selected +{num}",
+        "start_msg": "🕷️ <b>SpiderAi.V2</b>\n\n📊 Stock: <b>{total}</b>\n🏷️ Categories: <b>{countries}</b>\n\nSelect a country / service below:",
+        "empty_stock": "🕷️ <b>SpiderAi.V2</b>\n\n⚠️ No numbers have been added by Admin yet.",
     }
     tpl = (id_map if lang == "id" else en_map).get(key, key)
     return tpl.format(**kw) if kw else tpl
@@ -240,15 +302,11 @@ def list_groups():
 
 
 def _required_group_chat():
-    if REQUIRED_GROUP_ID_RAW:
-        return _parse_chat_target(REQUIRED_GROUP_ID_RAW)
-    return None
+    return _parse_chat_target(REQUIRED_GROUP_ID_RAW) if REQUIRED_GROUP_ID_RAW else None
 
 
 def _required_channel_chat():
-    if REQUIRED_CHANNEL_ID_RAW:
-        return _parse_chat_target(REQUIRED_CHANNEL_ID_RAW)
-    return None
+    return _parse_chat_target(REQUIRED_CHANNEL_ID_RAW) if REQUIRED_CHANNEL_ID_RAW else None
 
 
 def extract_otp(text: str) -> str:
@@ -261,7 +319,7 @@ def extract_otp(text: str) -> str:
     if match_dash:
         return match_dash.group(1)
     match_code_label = re.search(
-        r"(?:code|otp|pin)[^\d]{0,15}(\d{3}[-\s]?\d{3}|\d{4,8})",
+        r"(?:code|otp|pin|codigo)[^\d]{0,15}(\d{3}[-\s]?\d{3}|\d{4,8})",
         text,
         re.IGNORECASE,
     )
@@ -298,24 +356,11 @@ def detect_app_meta(sms_text: str, sender: str = ""):
     return "📩", "SMS"
 
 
-def build_otp_message(
-    otp: str,
-    svc: dict,
-    flag: str,
-    country: str,
-    region_code: str,
-    masked_num: str,
-    sms_text: str = "",
-) -> str:
+def build_otp_message(otp: str, svc: dict, flag: str, country: str, region_code: str, masked_num: str, sms_text: str = "") -> str:
     raw_num = _clean_digits(masked_num)
-    if len(raw_num) >= 8:
-        phone_formatted = f"<b>{raw_num[:4]}•🕷️•{raw_num[-4:]}</b>"
-    else:
-        phone_formatted = f"<b>{raw_num}</b>"
-
+    phone_formatted = f"<b>{raw_num[:4]}•🕷️•{raw_num[-4:]}</b>" if len(raw_num) >= 8 else f"<b>{raw_num}</b>"
     prefix = raw_num[:6] if len(raw_num) >= 6 else raw_num
     clean_sms = (sms_text or "").replace("<#>", "").strip()
-
     return (
         f"¤ {flag} <b>{region_code}</b> ¤ {phone_formatted} ¤\n"
         f"<b>Prefix:</b> <tg-spoiler>{prefix}</tg-spoiler>\n"
@@ -398,6 +443,8 @@ def _is_member_of_chat(chat_target, user_id: int) -> bool:
 
 
 def _check_force_join(user_id: int, bypass_cache: bool = False):
+    if _is_admin(user_id):
+        return True, "", None
     grp_chat = _required_group_chat()
     chn_chat = _required_channel_chat()
     if not grp_chat and not chn_chat:
@@ -412,7 +459,6 @@ def _check_force_join(user_id: int, bypass_cache: bool = False):
 
     missing_group = bool(grp_chat) and not _is_member_of_chat(grp_chat, user_id)
     missing_channel = bool(chn_chat) and not _is_member_of_chat(chn_chat, user_id)
-
     ok = (not missing_group) and (not missing_channel)
     with _state_lock:
         _join_cache[user_id] = (now, ok)
@@ -430,185 +476,41 @@ def _check_force_join(user_id: int, bypass_cache: bool = False):
         lines.append("• <b>Channel</b>")
         if REQUIRED_CHANNEL_URL:
             rows.append([{"text": _t(user_id, "join_channel"), "url": REQUIRED_CHANNEL_URL, "style": "success"}])
-
     rows.append([{"text": _t(user_id, "check_join"), "callback_data": "check_join", "style": "primary"}])
     return False, "\n".join(lines), {"inline_keyboard": rows}
 
 
-def _filter_catalog_locked(raw_by_region: dict) -> dict:
-    filtered = {}
-    for code, meta in raw_by_region.items():
-        if code == "INTL":
-            continue
-        avail = [n for n in (meta.get("numbers") or []) if n not in _used_numbers]
-        if avail:
-            filtered[code] = {
-                "flag": meta["flag"],
-                "country": meta["country"],
-                "numbers": avail,
-            }
-    return filtered
+def _get_active_catalog() -> dict:
+    with _state_lock:
+        out = {}
+        for cid, item in _manual_catalog.items():
+            avail = [n for n in item.get("numbers", []) if n not in _used_numbers]
+            if avail:
+                out[cid] = {
+                    "id": cid,
+                    "label": item["label"],
+                    "flag": item["flag"],
+                    "numbers": avail,
+                }
+        return out
 
 
-def _record_otp_and_burn_if_needed(recipient: str) -> bool:
+def _record_otp_and_burn_if_needed(recipient: str):
+    if OTP_BURN_AFTER <= 0:
+        return
     clean_num = _clean_digits(recipient)
     if not clean_num:
-        return False
-    burned_now = False
+        return
     with _state_lock:
         hits = _otp_hit_count.get(clean_num, 0) + 1
         _otp_hit_count[clean_num] = hits
         if hits >= OTP_BURN_AFTER and clean_num not in _used_numbers:
             _used_numbers.add(clean_num)
             _number_watchers.pop(clean_num, None)
-            burned_now = True
-            for sess in _user_sessions.values():
-                if sess.get("active_number") == clean_num:
-                    sess["active_number"] = ""
-                if clean_num in (sess.get("batch") or []):
-                    sess["batch"] = [x for x in sess["batch"] if x != clean_num]
-    if burned_now:
-        _log("BURN", f"Removed +{clean_num} after {hits} OTP(s)")
-    return burned_now
+            _log("BURN", f"Burned +{clean_num} after {hits} OTP(s)")
 
 
-def _extract_rows_and_pages(body: dict, page: int):
-    rows = []
-    if isinstance(body.get("data"), list):
-        rows = body.get("data")
-    elif isinstance(body.get("data"), dict) and isinstance(body["data"].get("data"), list):
-        rows = body["data"]["data"]
-    elif isinstance(body.get("numbers"), list):
-        rows = body.get("numbers")
-
-    pag = body.get("pagination") or body.get("meta") or {}
-    if not isinstance(pag, dict):
-        pag = {}
-    curr = int(pag.get("current_page") or pag.get("page") or body.get("current_page") or page)
-    last = int(pag.get("last_page") or pag.get("total_pages") or body.get("last_page") or page)
-    return rows, curr, last
-def _fetch_catalog_from_api():
-    global _catalog_refreshing
-    if not IVAS_API_KEY:
-        with _catalog_refresh_lock:
-            _catalog_refreshing = False
-        return
-
-    headers = {"Authorization": f"Bearer {IVAS_API_KEY}", "Accept": "application/json"}
-    with _state_lock:
-        start_page = int(_numbers_cache.get("next_page") or 1)
-        if start_page < 1 or start_page > NUMBERS_MAX_PAGES:
-            start_page = 1
-
-    pages_this_run = min(NUMBERS_BATCH_PAGES, NUMBERS_MAX_PAGES - start_page + 1)
-    end_page = start_page + pages_this_run - 1
-    newly_added = 0
-    next_page_after = start_page
-
-    try:
-        for idx, page in enumerate(range(start_page, end_page + 1)):
-            if idx > 0:
-                time.sleep(2.0)
-
-            r = _api_session.get(
-                f"{IVAS_API_BASE}/numbers",
-                headers=headers,
-                params={"per_page": NUMBERS_PER_PAGE, "page": page},
-                timeout=12,
-            )
-            if r.status_code == 429:
-                _log("API-429", f"Numbers page {page} rate limited, keep saved & resume at page {page}")
-                next_page_after = page
-                break
-
-            r.raise_for_status()
-            body = r.json()
-            if not isinstance(body, dict):
-                next_page_after = 1
-                break
-
-            rows, curr, last = _extract_rows_and_pages(body, page)
-            if not rows:
-                next_page_after = 1
-                break
-
-            page_new = 0
-            with _state_lock:
-                seen_all = _numbers_cache.setdefault("seen_all", set())
-                by_region = _numbers_cache.setdefault("by_region", {})
-                for row in rows:
-                    if not isinstance(row, dict):
-                        continue
-                    raw_n = (
-                        row.get("number")
-                        or row.get("phone")
-                        or row.get("phone_number")
-                        or row.get("msisdn")
-                        or ""
-                    )
-                    n = _clean_digits(raw_n)
-                    if not n or n in seen_all:
-                        continue
-                    flag, country, region_code = detect_country_meta(n)
-                    if region_code == "INTL":
-                        continue
-                    seen_all.add(n)
-                    entry = by_region.setdefault(
-                        region_code,
-                        {"flag": flag, "country": country, "numbers": []},
-                    )
-                    entry["numbers"].append(n)
-                    page_new += 1
-                    newly_added += 1
-
-            if page >= NUMBERS_MAX_PAGES:
-                next_page_after = 1
-                break
-            else:
-                next_page_after = page + 1
-                
-
-        with _state_lock:
-            _numbers_cache["next_page"] = next_page_after
-            _numbers_cache["ts"] = time.monotonic()
-            by_region = _numbers_cache.get("by_region") or {}
-            total_saved = sum(len(v["numbers"]) for v in by_region.values())
-            summary = ", ".join(f"{k}={len(v['numbers'])}" for k, v in sorted(by_region.items()))
-            _log("CAT", f"+{newly_added} new | saved={total_saved} -> {summary or 'empty'} (next_page={next_page_after})")
-    except Exception as e:
-        _log("CAT-ERR", f"{e}")
-    finally:
-        with _catalog_refresh_lock:
-            _catalog_refreshing = False
-
-
-def _trigger_bg_catalog_refresh():
-    global _catalog_refreshing
-    with _catalog_refresh_lock:
-        if _catalog_refreshing:
-            return
-        _catalog_refreshing = True
-    _bg_executor.submit(_fetch_catalog_from_api)
-
-
-def _fetch_numbers_catalog(force: bool = False) -> dict:
-    now = time.monotonic()
-    with _state_lock:
-        has_cache = bool(_numbers_cache["by_region"])
-        expired = (now - _numbers_cache["ts"]) >= NUMBERS_CACHE_TTL
-        cached_filtered = _filter_catalog_locked(_numbers_cache["by_region"]) if has_cache else {}
-
-    if has_cache:
-        if force or expired:
-            _trigger_bg_catalog_refresh()
-        return cached_filtered
-
-    _fetch_catalog_from_api()
-    with _state_lock:
-        return _filter_catalog_locked(_numbers_cache["by_region"])
-
-
-def _assign_fresh_batch(user_id: int, region_code: str, nums: list, rotate: bool = False):
+def _assign_fresh_batch(user_id: int, cat_id: str, nums: list, rotate: bool = False):
     global _global_alloc_cursor
     avail = [n for n in nums if n not in _used_numbers]
     if not avail:
@@ -617,14 +519,9 @@ def _assign_fresh_batch(user_id: int, region_code: str, nums: list, rotate: bool
     with _state_lock:
         sess = _user_sessions.setdefault(
             user_id,
-            {
-                "region": region_code,
-                "active_number": "",
-                "batch": [],
-                "seen_by_user": set(),
-            },
+            {"cat_id": cat_id, "batch": [], "seen_by_user": set()},
         )
-        sess["region"] = region_code
+        sess["cat_id"] = cat_id
         seen = sess.setdefault("seen_by_user", set())
 
         if not rotate:
@@ -645,20 +542,19 @@ def _assign_fresh_batch(user_id: int, region_code: str, nums: list, rotate: bool
             _number_watchers.setdefault(n, set()).add(user_id)
 
         sess["batch"] = chosen
-        sess["active_number"] = chosen[0] if chosen else ""
         return chosen
 
 
-def _main_menu_markup(user_id: int, by_region: dict) -> dict:
+def _main_menu_markup(user_id: int, catalog: dict) -> dict:
     rows = []
     current_row = []
     styles = ("primary", "success")
     idx = 0
-    for code, meta in sorted(by_region.items(), key=lambda x: x[1]["country"]):
-        label = f"{meta['flag']} {meta['country']} ({len(meta['numbers'])})"
+    for cid, meta in sorted(catalog.items(), key=lambda x: x[1]["label"].lower()):
+        label = f"{meta['flag']} {meta['label']} ({len(meta['numbers'])})"
         current_row.append({
             "text": label,
-            "callback_data": f"reg:{code}",
+            "callback_data": f"cat:{cid}",
             "style": styles[idx % len(styles)],
         })
         idx += 1
@@ -667,54 +563,250 @@ def _main_menu_markup(user_id: int, by_region: dict) -> dict:
             current_row = []
     if current_row:
         rows.append(current_row)
-    if not rows:
-        rows.append([{"text": _t(user_id, "refresh"), "callback_data": "refresh_reg", "style": "primary"}])
+    if _is_admin(user_id):
+        rows.append([{"text": "⚙️ Admin Panel (Add / Edit)", "callback_data": "adm:menu", "style": "danger"}])
     if OTP_GROUP_URL:
         rows.append([{"text": _t(user_id, "otp_group"), "url": OTP_GROUP_URL, "style": "primary"}])
     return {"inline_keyboard": rows}
 
 
-def _numbers_view(user_id: int, region_code: str, force_refresh: bool = False, rotate: bool = False):
-    by_region = _fetch_numbers_catalog(force=force_refresh)
-    meta = by_region.get(region_code)
+def _numbers_view(user_id: int, cat_id: str, rotate: bool = True):
+    catalog = _get_active_catalog()
+    meta = catalog.get(cat_id)
     if not meta or not meta["numbers"]:
-        text = _t(user_id, "no_numbers")
         kb_rows = [[{"text": _t(user_id, "change_country"), "callback_data": "home", "style": "danger"}]]
         if OTP_GROUP_URL:
             kb_rows.append([{"text": _t(user_id, "otp_group"), "url": OTP_GROUP_URL, "style": "primary"}])
-        return text, {"inline_keyboard": kb_rows}
+        return _t(user_id, "no_numbers"), {"inline_keyboard": kb_rows}
 
-    picked = _assign_fresh_batch(user_id, region_code, meta["numbers"], rotate=rotate)
+    picked = _assign_fresh_batch(user_id, cat_id, meta["numbers"], rotate=rotate)
     if not picked:
-        text = _t(user_id, "no_numbers")
         kb_rows = [[{"text": _t(user_id, "change_country"), "callback_data": "home", "style": "danger"}]]
-        if OTP_GROUP_URL:
-            kb_rows.append([{"text": _t(user_id, "otp_group"), "url": OTP_GROUP_URL, "style": "primary"}])
-        return text, {"inline_keyboard": kb_rows}
+        return _t(user_id, "no_numbers"), {"inline_keyboard": kb_rows}
 
-    text = _t(user_id, "assigned_header", flag=meta["flag"], country=meta["country"])
-
+    text = _t(user_id, "assigned_header", flag=meta["flag"], country=meta["label"])
     kb_rows = []
     for n in picked:
-        kb_rows.append([{"text": f"📋 +{n}", "callback_data": f"pick:{region_code}:{n}", "style": "primary"}])
+        kb_rows.append([{
+            "text": f"📋 +{n}",
+            "copy_text": {"text": f"+{n}"},
+            "style": "primary",
+        }])
 
     all_nums_text = "\n".join(f"+{n}" for n in picked)
     kb_rows.append([{"text": _t(user_id, "copy_all"), "copy_text": {"text": all_nums_text}, "style": "primary"}])
-    kb_rows.append([{"text": _t(user_id, "change_num"), "callback_data": f"chgnum:{region_code}", "style": "success"}])
+    kb_rows.append([{"text": _t(user_id, "change_num"), "callback_data": f"chgnum:{cat_id}", "style": "success"}])
     kb_rows.append([{"text": _t(user_id, "change_country"), "callback_data": "home", "style": "danger"}])
     if OTP_GROUP_URL:
         kb_rows.append([{"text": _t(user_id, "otp_group"), "url": OTP_GROUP_URL, "style": "primary"}])
     return text, {"inline_keyboard": kb_rows}
+def _admin_menu_view():
+    with _state_lock:
+        cats = list(_manual_catalog.values())
+    total_nums = sum(len(c.get("numbers", [])) for c in cats)
+    lines = [
+        "⚙️ <b>Admin Panel — Kelola Nomor & Kategori</b>\n",
+        f"📦 Total Kategori: <b>{len(cats)}</b>",
+        f"📱 Total Nomor Tersimpan: <b>{total_nums}</b>\n",
+        "Pilih aksi atau pilih kategori untuk di-edit:",
+    ]
+    rows = [
+        [{"text": "➕ Tambah Kategori / Nomor Baru", "callback_data": "adm:new_cat", "style": "success"}],
+    ]
+    for c in sorted(cats, key=lambda x: x["label"].lower()):
+        rows.append([
+            {
+                "text": f"✏️ {c['flag']} {c['label']} ({len(c.get('numbers', []))})",
+                "callback_data": f"adm:cat:{c['id']}",
+                "style": "primary",
+            }
+        ])
+    if cats:
+        rows.append([{"text": "🗑️ Hapus Semua Stok", "callback_data": "adm:clear_all_ask", "style": "danger"}])
+    rows.append([{"text": "🏠 Kembali ke Menu Utama", "callback_data": "home", "style": "primary"}])
+    return "\n".join(lines), {"inline_keyboard": rows}
+
+
+def _admin_cat_detail_view(cat_id: str):
+    with _state_lock:
+        c = _manual_catalog.get(cat_id)
+    if not c:
+        return _admin_menu_view()
+    nums = c.get("numbers", [])
+    preview = "\n".join(f"• <code>+{n}</code>" for n in nums[:15])
+    if len(nums) > 15:
+        preview += f"\n<i>...dan {len(nums) - 15} nomor lainnya</i>"
+    if not preview:
+        preview = "<i>(Kosong)</i>"
+
+    text = (
+        f"✏️ <b>Edit Kategori</b>\n\n"
+        f"🏷️ <b>Nama:</b> {c['flag']} {c['label']}\n"
+        f"📊 <b>Jumlah Nomor:</b> {len(nums)}\n\n"
+        f"<b>Daftar Nomor:</b>\n{preview}"
+    )
+    rows = [
+        [{"text": "➕ Tambah Nomor ke Kategori Ini", "callback_data": f"adm:add_nums:{cat_id}", "style": "success"}],
+        [{"text": "🏷️ Ganti Nama / Label Kategori", "callback_data": f"adm:rename:{cat_id}", "style": "primary"}],
+        [{"text": "➖ Hapus Nomor Tertentu", "callback_data": f"adm:del_nums:{cat_id}", "style": "primary"}],
+        [{"text": "🗑️ Hapus Kategori Ini", "callback_data": f"adm:del_cat:{cat_id}", "style": "danger"}],
+        [{"text": "⬅️ Kembali ke Admin Panel", "callback_data": "adm:menu", "style": "primary"}],
+    ]
+    return text, {"inline_keyboard": rows}
+
+
+def _extract_numbers_from_text(raw_text: str) -> list:
+    found = []
+    for token in re.split(r"[\s,;]+", raw_text or ""):
+        digits = _clean_digits(token)
+        if 7 <= len(digits) <= 16 and digits not in found:
+            found.append(digits)
+    return found
+
+
+def _handle_admin_text_input(chat_id: int, user_id: int, text: str) -> bool:
+    if not _is_admin(user_id):
+        return False
+    with _state_lock:
+        st = _admin_states.get(user_id)
+    if not st:
+        return False
+
+    if text.lower() in ("/cancel", "batal", "cancel"):
+        with _state_lock:
+            _admin_states.pop(user_id, None)
+        t, kb = _admin_menu_view()
+        send_tg_message(chat_id, "❌ Dibatalkan.\n\n" + t, reply_markup=kb)
+        return True
+
+    action = st.get("action")
+
+    if action == "await_new_cat_label":
+        label = text.strip()
+        if not label:
+            send_tg_message(chat_id, "⚠️ Nama kategori tidak boleh kosong. Ketik ulang atau /cancel:")
+            return True
+        flag = _guess_flag_from_label_or_numbers(label, [])
+        cid = _slugify_cat_id(label)
+        with _state_lock:
+            if cid in _manual_catalog:
+                cid = f"{cid}_{int(time.time()) % 1000}"
+            _admin_states[user_id] = {
+                "action": "await_new_cat_numbers",
+                "cat_id": cid,
+                "label": label,
+                "flag": flag,
+            }
+        send_tg_message(
+            chat_id,
+            f"✅ Kategori: <b>{flag} {label}</b>\n\n"
+            f"Sekarang kirim/paste daftar nomornya (pisahkan dengan baris baru, spasi, atau koma).\n"
+            f"Ketik /cancel untuk batal.",
+        )
+        return True
+
+    if action == "await_new_cat_numbers":
+        nums = _extract_numbers_from_text(text)
+        if not nums:
+            send_tg_message(chat_id, "⚠️ Tidak ada nomor valid terbaca. Paste nomornya (minimal 7 digit) atau ketik /cancel:")
+            return True
+        cid = st["cat_id"]
+        label = st["label"]
+        flag = st["flag"]
+        if flag == "📱":
+            flag = _guess_flag_from_label_or_numbers(label, nums)
+        with _state_lock:
+            _manual_catalog[cid] = {
+                "id": cid,
+                "label": label,
+                "flag": flag,
+                "numbers": nums,
+            }
+            for n in nums:
+                _used_numbers.discard(n)
+                _otp_hit_count.pop(n, None)
+            _admin_states.pop(user_id, None)
+            _save_catalog_locked()
+        t, kb = _admin_cat_detail_view(cid)
+        send_tg_message(chat_id, f"✅ Berhasil menambah <b>{len(nums)}</b> nomor!\n\n" + t, reply_markup=kb)
+        return True
+
+    if action == "await_add_nums":
+        cid = st["cat_id"]
+        nums = _extract_numbers_from_text(text)
+        if not nums:
+            send_tg_message(chat_id, "⚠️ Tidak ada nomor valid terbaca. Paste nomornya atau ketik /cancel:")
+            return True
+        added = 0
+        with _state_lock:
+            c = _manual_catalog.get(cid)
+            if c:
+                for n in nums:
+                    if n not in c["numbers"]:
+                        c["numbers"].append(n)
+                        added += 1
+                    _used_numbers.discard(n)
+                    _otp_hit_count.pop(n, None)
+                if c.get("flag") == "📱":
+                    c["flag"] = _guess_flag_from_label_or_numbers(c["label"], c["numbers"])
+                _save_catalog_locked()
+            _admin_states.pop(user_id, None)
+        t, kb = _admin_cat_detail_view(cid)
+        send_tg_message(chat_id, f"✅ Ditambahkan <b>{added}</b> nomor baru!\n\n" + t, reply_markup=kb)
+        return True
+
+    if action == "await_rename":
+        cid = st["cat_id"]
+        new_label = text.strip()
+        if not new_label:
+            send_tg_message(chat_id, "⚠️ Nama tidak boleh kosong. Ketik ulang atau /cancel:")
+            return True
+        with _state_lock:
+            c = _manual_catalog.get(cid)
+            if c:
+                c["label"] = new_label
+                c["flag"] = _guess_flag_from_label_or_numbers(new_label, c.get("numbers", []))
+                _save_catalog_locked()
+            _admin_states.pop(user_id, None)
+        t, kb = _admin_cat_detail_view(cid)
+        send_tg_message(chat_id, f"✅ Nama kategori diubah ke <b>{new_label}</b>!\n\n" + t, reply_markup=kb)
+        return True
+
+    if action == "await_del_nums":
+        cid = st["cat_id"]
+        nums = set(_extract_numbers_from_text(text))
+        if not nums:
+            send_tg_message(chat_id, "⚠️ Paste nomor yang mau dihapus atau ketik /cancel:")
+            return True
+        removed = 0
+        with _state_lock:
+            c = _manual_catalog.get(cid)
+            if c:
+                before = len(c["numbers"])
+                c["numbers"] = [n for n in c["numbers"] if n not in nums]
+                removed = before - len(c["numbers"])
+                _save_catalog_locked()
+            _admin_states.pop(user_id, None)
+        t, kb = _admin_cat_detail_view(cid)
+        send_tg_message(chat_id, f"🗑️ Berhasil menghapus <b>{removed}</b> nomor.\n\n" + t, reply_markup=kb)
+        return True
+
+    return False
+
+
 def _handle_command_start(chat_id: int, user_id: int, edit_msg_id=None, bypass_join_cache: bool = False):
     ok, lock_text, lock_kb = _check_force_join(user_id, bypass_cache=bypass_join_cache)
     if not ok:
         send_tg_message(chat_id, lock_text, reply_markup=lock_kb, edit_message_id=edit_msg_id)
         return
 
-    by_region = _fetch_numbers_catalog(force=False)
-    total_nums = sum(len(v["numbers"]) for v in by_region.values())
-    text = _t(user_id, "start_msg", total=total_nums, countries=len(by_region))
-    markup = _main_menu_markup(user_id, by_region)
+    catalog = _get_active_catalog()
+    total_nums = sum(len(v["numbers"]) for v in catalog.values())
+    if total_nums == 0:
+        text = _t(user_id, "empty_stock")
+    else:
+        text = _t(user_id, "start_msg", total=total_nums, countries=len(catalog))
+    markup = _main_menu_markup(user_id, catalog)
     send_tg_message(chat_id, text, reply_markup=markup, edit_message_id=edit_msg_id)
 
 
@@ -747,41 +839,114 @@ def _handle_callback(cb: dict):
     answer_callback(cb_id)
 
     if data == "home":
-        _trigger_bg_catalog_refresh()
+        with _state_lock:
+            _admin_states.pop(user_id, None)
         _handle_command_start(chat_id, user_id, edit_message_id=msg_id)
         return
 
-    if data == "refresh_reg":
-        _fetch_numbers_catalog(force=True)
-        _handle_command_start(chat_id, user_id, edit_message_id=msg_id)
-        return
-
-    if data.startswith("reg:"):
-        region_code = data.split(":", 1)[1]
-        text, kb = _numbers_view(user_id, region_code, rotate=True)
+    if data.startswith("cat:"):
+        cid = data.split(":", 1)[1]
+        text, kb = _numbers_view(user_id, cid, rotate=True)
         send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
         return
 
     if data.startswith("chgnum:"):
-        region_code = data.split(":", 1)[1]
-        text, kb = _numbers_view(user_id, region_code, rotate=True)
+        cid = data.split(":", 1)[1]
+        text, kb = _numbers_view(user_id, cid, rotate=True)
         send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
         return
 
-    if data.startswith("pick:"):
-        parts = data.split(":", 2)
-        region_code = parts[1] if len(parts) > 1 else ""
-        chosen = _clean_digits(parts[2] if len(parts) > 2 else "")
-        with _state_lock:
-            sess = _user_sessions.setdefault(
-                user_id,
-                {"region": region_code, "active_number": chosen, "batch": [], "seen_by_user": set()},
+    if data.startswith("adm:"):
+        if not _is_admin(user_id):
+            return
+        sub = data[4:]
+        if sub == "menu":
+            with _state_lock:
+                _admin_states.pop(user_id, None)
+            t, kb = _admin_menu_view()
+            send_tg_message(chat_id, t, reply_markup=kb, edit_message_id=msg_id)
+            return
+
+        if sub == "new_cat":
+            with _state_lock:
+                _admin_states[user_id] = {"action": "await_new_cat_label"}
+            send_tg_message(
+                chat_id,
+                "➕ <b>Buat Kategori Baru</b>\n\n"
+                "Ketik nama kategori & layanan yang diinginkan.\n"
+                "Contoh: <code>Indonesia (WhatsApp)</code> atau <code>Ecuador (Spotify)</code>\n\n"
+                "Ketik /cancel untuk batal.",
+                edit_message_id=msg_id,
             )
-            sess["active_number"] = chosen
-            if chosen:
-                _number_watchers.setdefault(chosen, set()).add(user_id)
-        answer_callback(cb_id, _t(user_id, "picked_toast", num=chosen))
-        return
+            return
+
+        if sub.startswith("cat:"):
+            cid = sub.split(":", 1)[1]
+            t, kb = _admin_cat_detail_view(cid)
+            send_tg_message(chat_id, t, reply_markup=kb, edit_message_id=msg_id)
+            return
+
+        if sub.startswith("add_nums:"):
+            cid = sub.split(":", 1)[1]
+            with _state_lock:
+                _admin_states[user_id] = {"action": "await_add_nums", "cat_id": cid}
+            send_tg_message(
+                chat_id,
+                "➕ <b>Tambah Nomor</b>\n\nPaste daftar nomor yang mau ditambahkan (pisahkan dengan enter/spasi/koma), atau ketik /cancel:",
+                edit_message_id=msg_id,
+            )
+            return
+
+        if sub.startswith("rename:"):
+            cid = sub.split(":", 1)[1]
+            with _state_lock:
+                _admin_states[user_id] = {"action": "await_rename", "cat_id": cid}
+            send_tg_message(
+                chat_id,
+                "🏷️ <b>Ganti Nama Kategori</b>\n\nKetik nama/label baru (contoh: <code>Indonesia (WhatsApp)</code>), atau ketik /cancel:",
+                edit_message_id=msg_id,
+            )
+            return
+
+        if sub.startswith("del_nums:"):
+            cid = sub.split(":", 1)[1]
+            with _state_lock:
+                _admin_states[user_id] = {"action": "await_del_nums", "cat_id": cid}
+            send_tg_message(
+                chat_id,
+                "➖ <b>Hapus Nomor Tertentu</b>\n\nPaste nomor-nomor yang mau dihapus, atau ketik /cancel:",
+                edit_message_id=msg_id,
+            )
+            return
+
+        if sub.startswith("del_cat:"):
+            cid = sub.split(":", 1)[1]
+            with _state_lock:
+                _manual_catalog.pop(cid, None)
+                _save_catalog_locked()
+            t, kb = _admin_menu_view()
+            send_tg_message(chat_id, "🗑️ Kategori dihapus.\n\n" + t, reply_markup=kb, edit_message_id=msg_id)
+            return
+
+        if sub == "clear_all_ask":
+            kb = {
+                "inline_keyboard": [
+                    [{"text": "✅ Ya, Hapus Semua", "callback_data": "adm:clear_all_yes", "style": "danger"}],
+                    [{"text": "❌ Batal", "callback_data": "adm:menu", "style": "primary"}],
+                ]
+            }
+            send_tg_message(chat_id, "⚠️ Yakin mau menghapus <b>SEMUA</b> kategori & nomor?", reply_markup=kb, edit_message_id=msg_id)
+            return
+
+        if sub == "clear_all_yes":
+            with _state_lock:
+                _manual_catalog.clear()
+                _used_numbers.clear()
+                _otp_hit_count.clear()
+                _save_catalog_locked()
+            t, kb = _admin_menu_view()
+            send_tg_message(chat_id, "🗑️ Semua stok berhasil dikosongkan.\n\n" + t, reply_markup=kb, edit_message_id=msg_id)
+            return
 
 
 def _process_update(upd: dict):
@@ -797,8 +962,24 @@ def _process_update(upd: dict):
     user_id = int(user.get("id") or chat_id)
     _set_user_lang(user_id, user.get("language_code", ""))
 
-    if chat.get("type") == "private" and text.startswith("/start"):
+    if chat.get("type") != "private":
+        return
+
+    if text.startswith("/start"):
+        with _state_lock:
+            _admin_states.pop(user_id, None)
         _handle_command_start(chat_id, user_id, bypass_join_cache=True)
+        return
+
+    if text.startswith("/admin") and _is_admin(user_id):
+        with _state_lock:
+            _admin_states.pop(user_id, None)
+        t, kb = _admin_menu_view()
+        send_tg_message(chat_id, t, reply_markup=kb)
+        return
+
+    if _handle_admin_text_input(chat_id, user_id, text):
+        return
 
 
 def _route_otp_to_targets(otp: str, sender: str, flag: str, region_code: str, recipient: str, sms_text: str):
@@ -807,14 +988,18 @@ def _route_otp_to_targets(otp: str, sender: str, flag: str, region_code: str, re
     app_icon, app_tag = detect_app_meta(sms_text, sender)
     svc = {"icon": app_icon, "tag": app_tag, "sender": sender}
 
+    has_otp = bool(otp and str(otp).strip() and str(otp).strip() != "-")
+    copy_payload_text = str(otp).strip() if has_otp else (f"+{clean_num}" if clean_num else "-")
+    otp_btn_label = f"📩 {otp}" if has_otp else f"📋 +{clean_num}"
+
     group_msg_body = build_otp_message(otp, svc, flag, country, region_code, recipient, sms_text)
     bot_msg_body = build_bot_simple_otp_message(otp, sender, flag, region_code, recipient, sms_text)
 
     group_rows = [
         [
             {
-                "text": f"📩 {otp}",
-                "copy_text": {"text": otp},
+                "text": otp_btn_label,
+                "copy_text": {"text": copy_payload_text},
                 "style": "primary",
             }
         ]
@@ -835,8 +1020,8 @@ def _route_otp_to_targets(otp: str, sender: str, flag: str, region_code: str, re
         "inline_keyboard": [
             [
                 {
-                    "text": f"📩 {otp}",
-                    "copy_text": {"text": otp},
+                    "text": otp_btn_label,
+                    "copy_text": {"text": copy_payload_text},
                     "style": "primary",
                 }
             ]
@@ -954,6 +1139,13 @@ def _otp_poll_loop(seed_existing: bool = True):
                     fp = _message_fingerprint(m)
                     if _mark_and_check_seen(fp, now_ts):
                         continue
+            else:
+                for m in reversed(items):
+                    if not isinstance(m, dict):
+                        continue
+                    fp = _message_fingerprint(m)
+                    if _mark_and_check_seen(fp, now_ts):
+                        continue
                     sender = str(m.get("source") or "-").strip()
                     recipient = str(m.get("number") or "-").strip()
                     sms_text = str(m.get("message") or "").strip()
@@ -973,6 +1165,7 @@ def ensure_workers_started():
     global _poller_started
     with _poller_guard:
         if not _poller_started:
+            _load_catalog()
             threading.Thread(target=_otp_poll_loop, kwargs={"seed_existing": True}, daemon=True).start()
             threading.Thread(target=_tg_updates_loop, daemon=True).start()
             _poller_started = True
@@ -984,10 +1177,10 @@ ensure_workers_started()
 @app.route("/", methods=["GET"])
 def index():
     ensure_workers_started()
-    return jsonify({"status": "ok", "service": "SpdrV2", "mode": "api_bot"}), 200
+    return jsonify({"status": "ok", "service": "SpdrV2", "mode": "manual_catalog_api_otp"}), 200
 
 
 if __name__ == "__main__":
     ensure_workers_started()
     app.run(host="0.0.0.0", port=PORT, debug=False)
-            
+        
