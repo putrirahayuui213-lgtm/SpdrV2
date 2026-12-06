@@ -26,9 +26,10 @@ REQUIRED_GROUP_URL = os.getenv("REQUIRED_GROUP_URL", OTP_GROUP_URL).strip()
 REQUIRED_CHANNEL_URL = os.getenv("REQUIRED_CHANNEL_URL", ALL_FILES_URL).strip()
 
 CATALOG_FILE = os.getenv("CATALOG_FILE", "catalog_data.json").strip()
+STATS_FILE = os.getenv("STATS_FILE", "bot_stats.json").strip()
 POLL_INTERVAL = max(6.5, float(os.getenv("POLL_INTERVAL", "9.0")))
-NUMBERS_SHOWN = max(3, min(10, int(os.getenv("NUMBERS_SHOWN", "6"))))
-OTP_BURN_AFTER = max(0, int(os.getenv("OTP_BURN_AFTER", "0")))
+DEFAULT_ASSIGN_COUNT = max(1, min(10, int(os.getenv("NUMBERS_SHOWN", "5"))))
+MAX_SMS_PER_NUMBER = max(1, int(os.getenv("MAX_SMS_PER_NUMBER", "3")))
 JOIN_CACHE_TTL = 10.0
 PORT = int(os.getenv("PORT", "8080"))
 
@@ -124,17 +125,27 @@ _admin_states = {}
 _join_cache = {}
 _user_sessions = {}
 _user_langs = {}
+_user_settings = {}
+_user_profiles = {}
 _number_watchers = {}
-_otp_hit_count = {}
+_number_owner = {}
+_sms_hit_count = {}
 _used_numbers = set()
-_global_alloc_cursor = 0
 _poller_started = False
 _poller_guard = threading.Lock()
 _tg_offset = 0
 
 
+def _now_wib_dt() -> datetime:
+    return datetime.now(WIB)
+
+
 def _now_wib() -> str:
-    return datetime.now(WIB).strftime("%H:%M:%S")
+    return _now_wib_dt().strftime("%H:%M:%S")
+
+
+def _today_wib_str() -> str:
+    return _now_wib_dt().strftime("%Y-%m-%d")
 
 
 def _log(tag: str, msg: str):
@@ -165,18 +176,6 @@ def _slugify_cat_id(label: str) -> str:
     return base[:28]
 
 
-def _guess_flag_from_label_or_numbers(label: str, numbers: list) -> str:
-    low = (label or "").lower()
-    for _, (flag, cname, rcode) in COUNTRY_INFO.items():
-        if cname.lower() in low or re.search(rf"\b{re.escape(rcode.lower())}\b", low):
-            return flag
-    if numbers:
-        flag, _, _ = detect_country_meta(numbers[0])
-        if flag != "🌐":
-            return flag
-    return "📱"
-
-
 def _save_catalog_locked():
     try:
         parent = os.path.dirname(CATALOG_FILE)
@@ -188,34 +187,69 @@ def _save_catalog_locked():
         _log("CAT-SAVE-ERR", f"{e}")
 
 
-def _load_catalog():
-    global _manual_catalog
-    if not os.path.exists(CATALOG_FILE):
-        return
+def _save_stats_locked():
     try:
-        with open(CATALOG_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            cleaned = {}
-            for cid, item in data.items():
-                if not isinstance(item, dict):
-                    continue
-                nums = []
-                for n in item.get("numbers") or []:
-                    d = _clean_digits(n)
-                    if d and d not in nums:
-                        nums.append(d)
-                cleaned[str(cid)] = {
-                    "id": str(cid),
-                    "label": str(item.get("label") or cid).strip(),
-                    "flag": str(item.get("flag") or "📱").strip(),
-                    "numbers": nums,
-                }
-            with _state_lock:
-                _manual_catalog = cleaned
-            _log("CAT", f"Loaded {len(cleaned)} categories from {CATALOG_FILE}")
+        parent = os.path.dirname(STATS_FILE)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        payload = {
+            "profiles": _user_profiles,
+            "settings": {str(k): v for k, v in _user_settings.items()},
+            "used_numbers": sorted(_used_numbers),
+            "sms_hit_count": _sms_hit_count,
+        }
+        with open(STATS_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
     except Exception as e:
-        _log("CAT-LOAD-ERR", f"{e}")
+        _log("STATS-SAVE-ERR", f"{e}")
+
+
+def _load_catalog():
+    global _manual_catalog, _user_profiles, _user_settings, _used_numbers, _sms_hit_count
+    if os.path.exists(CATALOG_FILE):
+        try:
+            with open(CATALOG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                cleaned = {}
+                for cid, item in data.items():
+                    if not isinstance(item, dict):
+                        continue
+                    nums = []
+                    for n in item.get("numbers") or []:
+                        d = _clean_digits(n)
+                        if d and d not in nums:
+                            nums.append(d)
+                    cleaned[str(cid)] = {
+                        "id": str(cid),
+                        "label": str(item.get("label") or cid).strip(),
+                        "flag": str(item.get("flag") or "📱").strip(),
+                        "numbers": nums,
+                    }
+                with _state_lock:
+                    _manual_catalog = cleaned
+                _log("CAT", f"Loaded {len(cleaned)} categories from {CATALOG_FILE}")
+        except Exception as e:
+            _log("CAT-LOAD-ERR", f"{e}")
+
+    if os.path.exists(STATS_FILE):
+        try:
+            with open(STATS_FILE, "r", encoding="utf-8") as f:
+                st = json.load(f)
+            if isinstance(st, dict):
+                with _state_lock:
+                    if isinstance(st.get("profiles"), dict):
+                        _user_profiles = st["profiles"]
+                    if isinstance(st.get("settings"), dict):
+                        for k, v in st["settings"].items():
+                            if str(k).isdigit() and isinstance(v, dict):
+                                _user_settings[int(k)] = v
+                    if isinstance(st.get("used_numbers"), list):
+                        _used_numbers = {_clean_digits(x) for x in st["used_numbers"] if _clean_digits(x)}
+                    if isinstance(st.get("sms_hit_count"), dict):
+                        _sms_hit_count = {_clean_digits(k): int(v) for k, v in st["sms_hit_count"].items() if _clean_digits(k)}
+        except Exception as e:
+            _log("STATS-LOAD-ERR", f"{e}")
 def _set_user_lang(user_id: int, lang_code: str):
     if not user_id:
         return
@@ -230,6 +264,77 @@ def _get_user_lang(user_id: int) -> str:
         return _user_langs.get(user_id, "id")
 
 
+def _touch_user_profile(user: dict):
+    if not isinstance(user, dict):
+        return
+    uid = int(user.get("id") or 0)
+    if not uid:
+        return
+    first_name = str(user.get("first_name") or "").strip()
+    last_name = str(user.get("last_name") or "").strip()
+    full_name = f"{first_name} {last_name}".strip() or f"User {uid}"
+    username = str(user.get("username") or "").strip()
+    uname_fmt = f"@{username}" if username else "-"
+    today = _today_wib_str()
+
+    with _state_lock:
+        prof = _user_profiles.get(str(uid))
+        if not prof:
+            prof = {
+                "user_id": uid,
+                "name": full_name,
+                "username": uname_fmt,
+                "joined": _now_wib_dt().strftime("%Y-%m-%d %H:%M:%S"),
+                "total_otp": 0,
+                "today_date": today,
+                "today_otp": 0,
+            }
+            _user_profiles[str(uid)] = prof
+        else:
+            prof["name"] = full_name
+            prof["username"] = uname_fmt
+            if prof.get("today_date") != today:
+                prof["today_date"] = today
+                prof["today_otp"] = 0
+        _save_stats_locked()
+
+
+def _get_user_setting(user_id: int) -> dict:
+    with _state_lock:
+        s = _user_settings.get(user_id)
+        if not isinstance(s, dict):
+            s = {"assign_count": DEFAULT_ASSIGN_COUNT, "hide_cc": False}
+            _user_settings[user_id] = s
+        return {
+            "assign_count": max(1, min(10, int(s.get("assign_count") or DEFAULT_ASSIGN_COUNT))),
+            "hide_cc": bool(s.get("hide_cc", False)),
+        }
+
+
+def _format_number_display(digits: str, hide_cc: bool = False) -> str:
+    d = _clean_digits(digits)
+    if not d:
+        return ""
+    if not hide_cc:
+        return d
+    for code in sorted(COUNTRY_INFO.keys(), key=len, reverse=True):
+        if d.startswith(code) and len(d) > len(code) + 3:
+            return d[len(code):]
+    return d
+
+
+def _detect_country_meta_from_label_or_num(label: str, num_str: str):
+    low = (label or "").lower()
+    for _, (flag, cname, rcode) in COUNTRY_INFO.items():
+        if cname.lower() in low or re.search(rf"\b{re.escape(rcode.lower())}\b", low):
+            return flag, cname, rcode
+    digits = _clean_digits(num_str)
+    for code in sorted(COUNTRY_INFO.keys(), key=len, reverse=True):
+        if digits.startswith(code):
+            return COUNTRY_INFO[code]
+    return ("📱", label or "Unknown", "INTL")
+
+
 def _t(user_id: int, key: str, **kw) -> str:
     lang = _get_user_lang(user_id)
     id_map = {
@@ -238,16 +343,14 @@ def _t(user_id: int, key: str, **kw) -> str:
         "join_group": "👥 Join OTP Group",
         "join_channel": "📢 Join Channel",
         "check_join": "✅ Sudah Join, Cek Lagi",
-        "not_joined_toast": "Belum join grup/channel!",
         "force_join_toast": "Wajib join grup & channel dulu!",
-        "no_numbers": "⚠️ <b>Nomor di kategori ini sedang habis</b>",
+        "no_numbers": "⚠️ <b>Nomor di kategori ini sedang habis atau sedang dipakai user lain</b>",
         "assigned_header": "📱 <b>Nomor Berhasil Didapatkan</b>\n\n🏷️ <b>Kategori:</b> {flag} {country}\n⚡ <b>Pengiriman OTP:</b> Otomatis\n\n🔔 <b>Menunggu OTP...</b> Klik nomor di bawah untuk menyalin, kode OTP akan langsung masuk ke chat ini.",
         "copy_all": "📋 Copy All Numbers",
         "change_num": "🔄 Change Number",
         "change_country": "🌍 Change Country",
         "otp_group": "👥 OTP Group",
-        "refresh": "🔄 Refresh",
-        "start_msg": "🕷️ <b>SpiderAi.V2</b>\n\n📊 Stok: <b>{total}</b>\n🏷️ Kategori: <b>{countries}</b>\n\nPilih negara / layanan di bawah:",
+        "start_msg": "🕷️ <b>SpiderAi.V2</b>\n\n📊 Stok: <b>{total}</b>\n🏷️ Layanan / Kategori: <b>{countries}</b>\n\nPilih negara / layanan di bawah:",
         "empty_stock": "🕷️ <b>SpiderAi.V2</b>\n\n⚠️ Stok nomor belum ditambahkan oleh Admin.",
     }
     en_map = {
@@ -256,20 +359,38 @@ def _t(user_id: int, key: str, **kw) -> str:
         "join_group": "👥 Join OTP Group",
         "join_channel": "📢 Join Channel",
         "check_join": "✅ Joined, Check Again",
-        "not_joined_toast": "Not joined yet!",
         "force_join_toast": "Join group & channel first!",
-        "no_numbers": "⚠️ <b>No numbers left in this category</b>",
+        "no_numbers": "⚠️ <b>No numbers available in this category right now</b>",
         "assigned_header": "📱 <b>Number Assigned</b>\n\n🏷️ <b>Category:</b> {flag} {country}\n⚡ <b>OTP Delivery:</b> Automatic\n\n🔔 <b>Waiting for OTP...</b> Tap a number below to copy, OTP codes will arrive here automatically.",
         "copy_all": "📋 Copy All Numbers",
         "change_num": "🔄 Change Number",
         "change_country": "🌍 Change Country",
         "otp_group": "👥 OTP Group",
-        "refresh": "🔄 Refresh",
         "start_msg": "🕷️ <b>SpiderAi.V2</b>\n\n📊 Stock: <b>{total}</b>\n🏷️ Categories: <b>{countries}</b>\n\nSelect a country / service below:",
         "empty_stock": "🕷️ <b>SpiderAi.V2</b>\n\n⚠️ No numbers have been added by Admin yet.",
     }
     tpl = (id_map if lang == "id" else en_map).get(key, key)
     return tpl.format(**kw) if kw else tpl
+
+
+def _reply_main_keyboard(user_id: int) -> dict:
+    rows = [
+        [
+            {"text": "📞 Get Number"},
+            {"text": "👤 My Profile"},
+        ],
+        [
+            {"text": "🏆 Leaderboard"},
+            {"text": "⚙️ Setting"},
+        ],
+    ]
+    if _is_admin(user_id):
+        rows.append([{"text": "🛠️ Admin Panel"}])
+    return {
+        "keyboard": rows,
+        "resize_keyboard": True,
+        "is_persistent": True,
+    }
 
 
 def _parse_chat_target(raw: str):
@@ -479,11 +600,28 @@ def _check_force_join(user_id: int, bypass_cache: bool = False):
     return False, "\n".join(lines), {"inline_keyboard": rows}
 
 
-def _get_active_catalog() -> dict:
+def _release_user_batch_locked(user_id: int):
+    sess = _user_sessions.get(user_id)
+    if not isinstance(sess, dict):
+        return
+    for n in sess.get("batch") or []:
+        if _number_owner.get(n) == user_id:
+            _number_owner.pop(n, None)
+        if n in _number_watchers:
+            _number_watchers[n].discard(user_id)
+            if not _number_watchers[n]:
+                _number_watchers.pop(n, None)
+    sess["batch"] = []
+
+
+def _get_active_catalog(user_id: int = 0) -> dict:
     with _state_lock:
         out = {}
         for cid, item in _manual_catalog.items():
-            avail = [n for n in item.get("numbers", []) if n not in _used_numbers]
+            avail = [
+                n for n in item.get("numbers", [])
+                if n not in _used_numbers and (_number_owner.get(n) in (None, user_id))
+            ]
             if avail:
                 out[cid] = {
                     "id": cid,
@@ -494,28 +632,65 @@ def _get_active_catalog() -> dict:
         return out
 
 
-def _record_otp_and_burn_if_needed(recipient: str):
-    if OTP_BURN_AFTER <= 0:
+def _record_sms_and_retire_if_needed(recipient: str):
+    clean_num = _clean_digits(recipient)
+    if not clean_num:
+        return
+    retired = False
+    with _state_lock:
+        hits = _sms_hit_count.get(clean_num, 0) + 1
+        _sms_hit_count[clean_num] = hits
+        if hits >= MAX_SMS_PER_NUMBER:
+            _used_numbers.add(clean_num)
+            _number_owner.pop(clean_num, None)
+            _number_watchers.pop(clean_num, None)
+            for cid, item in _manual_catalog.items():
+                nums = item.get("numbers") or []
+                if clean_num in nums:
+                    item["numbers"] = [x for x in nums if x != clean_num]
+                    retired = True
+            _save_catalog_locked()
+        _save_stats_locked()
+    if retired:
+        _log("RETIRE-SMS", f"Removed +{clean_num} after {hits} SMS (limit={MAX_SMS_PER_NUMBER})")
+
+
+def _record_otp_for_watchers(recipient: str, otp: str):
+    if not otp or str(otp).strip() == "-":
         return
     clean_num = _clean_digits(recipient)
     if not clean_num:
         return
+    today = _today_wib_str()
     with _state_lock:
-        hits = _otp_hit_count.get(clean_num, 0) + 1
-        _otp_hit_count[clean_num] = hits
-        if hits >= OTP_BURN_AFTER and clean_num not in _used_numbers:
-            _used_numbers.add(clean_num)
-            _number_watchers.pop(clean_num, None)
-            _log("BURN", f"Burned +{clean_num} after {hits} OTP(s)")
+        watchers = list(_number_watchers.get(clean_num) or set())
+        owner = _number_owner.get(clean_num)
+        targets = set(watchers)
+        if owner:
+            targets.add(owner)
+        for uid in targets:
+            prof = _user_profiles.get(str(uid))
+            if isinstance(prof, dict):
+                if prof.get("today_date") != today:
+                    prof["today_date"] = today
+                    prof["today_otp"] = 0
+                prof["today_otp"] = int(prof.get("today_otp") or 0) + 1
+                prof["total_otp"] = int(prof.get("total_otp") or 0) + 1
+        _save_stats_locked()
 
 
 def _assign_fresh_batch(user_id: int, cat_id: str, nums: list, rotate: bool = False):
-    global _global_alloc_cursor
-    avail = [n for n in nums if n not in _used_numbers]
-    if not avail:
-        return []
+    setting = _get_user_setting(user_id)
+    want_count = setting["assign_count"]
 
     with _state_lock:
+        avail = [
+            n for n in nums
+            if n not in _used_numbers and (_number_owner.get(n) in (None, user_id))
+        ]
+        if not avail:
+            return []
+
         sess = _user_sessions.setdefault(
             user_id,
             {"cat_id": cat_id, "batch": [], "seen_by_user": set()},
@@ -524,20 +699,22 @@ def _assign_fresh_batch(user_id: int, cat_id: str, nums: list, rotate: bool = Fa
         seen = sess.setdefault("seen_by_user", set())
 
         if not rotate:
-            current_batch = [n for n in (sess.get("batch") or []) if n not in _used_numbers and n in avail]
+            current_batch = [
+                n for n in (sess.get("batch") or [])
+                if n not in _used_numbers and n in avail and _number_owner.get(n) == user_id
+            ]
             if current_batch:
                 return current_batch
 
+        _release_user_batch_locked(user_id)
+
         fresh_pool = [n for n in avail if n not in seen]
         source_pool = fresh_pool if fresh_pool else avail
-
-        start_idx = _global_alloc_cursor % len(source_pool)
-        take = min(NUMBERS_SHOWN, len(source_pool))
-        chosen = [source_pool[(start_idx + i) % len(source_pool)] for i in range(take)]
-        _global_alloc_cursor = (_global_alloc_cursor + take) % max(1, len(source_pool))
+        chosen = source_pool[:want_count]
 
         for n in chosen:
             seen.add(n)
+            _number_owner[n] = user_id
             _number_watchers.setdefault(n, set()).add(user_id)
 
         sess["batch"] = chosen
@@ -570,7 +747,7 @@ def _main_menu_markup(user_id: int, catalog: dict) -> dict:
 
 
 def _numbers_view(user_id: int, cat_id: str, rotate: bool = True):
-    catalog = _get_active_catalog()
+    catalog = _get_active_catalog(user_id)
     meta = catalog.get(cat_id)
     if not meta or not meta["numbers"]:
         kb_rows = [[{"text": _t(user_id, "change_country"), "callback_data": "home", "style": "danger"}]]
@@ -583,22 +760,143 @@ def _numbers_view(user_id: int, cat_id: str, rotate: bool = True):
         kb_rows = [[{"text": _t(user_id, "change_country"), "callback_data": "home", "style": "danger"}]]
         return _t(user_id, "no_numbers"), {"inline_keyboard": kb_rows}
 
-    text = _t(user_id, "assigned_header", flag=meta["flag"], country=meta["label"])
+    setting = _get_user_setting(user_id)
+    hide_cc = setting["hide_cc"]
+    flag, country, _ = _detect_country_meta_from_label_or_num(meta["label"], picked[0])
+    display_label = meta["label"] if hide_cc else (country if meta["label"].lower() == country.lower() else meta["label"])
+
+    text = _t(user_id, "assigned_header", flag=flag, country=display_label)
     kb_rows = []
+    displayed_list = []
     for n in picked:
+        disp_n = _format_number_display(n, hide_cc=hide_cc)
+        displayed_list.append(disp_n)
         kb_rows.append([{
-            "text": f"📋 +{n}",
-            "copy_text": {"text": f"+{n}"},
+            "text": f"📋 {disp_n}",
+            "copy_text": {"text": disp_n},
             "style": "primary",
         }])
 
-    all_nums_text = "\n".join(f"+{n}" for n in picked)
+    all_nums_text = "\n".join(displayed_list)
     kb_rows.append([{"text": _t(user_id, "copy_all"), "copy_text": {"text": all_nums_text}, "style": "primary"}])
     kb_rows.append([{"text": _t(user_id, "change_num"), "callback_data": f"chgnum:{cat_id}", "style": "success"}])
     kb_rows.append([{"text": _t(user_id, "change_country"), "callback_data": "home", "style": "danger"}])
     if OTP_GROUP_URL:
         kb_rows.append([{"text": _t(user_id, "otp_group"), "url": OTP_GROUP_URL, "style": "primary"}])
     return text, {"inline_keyboard": kb_rows}
+def _profile_view(user_id: int) -> str:
+    today = _today_wib_str()
+    with _state_lock:
+        prof = _user_profiles.get(str(user_id)) or {}
+        if prof.get("today_date") != today:
+            prof["today_date"] = today
+            prof["today_otp"] = 0
+        uid = prof.get("user_id", user_id)
+        name = prof.get("name") or f"User {user_id}"
+        uname = prof.get("username") or "-"
+        joined = prof.get("joined") or "-"
+        today_otp = int(prof.get("today_otp") or 0)
+        total_otp = int(prof.get("total_otp") or 0)
+
+    return (
+        f"👤 <b>My Profile</b>\n\n"
+        f"🆔 <b>User ID:</b> <code>{uid}</code>\n"
+        f"🙋 <b>Name:</b> {name} | {uname}\n"
+        f"📅 <b>Joined:</b> {joined}\n\n"
+        f"📊 <b>Statistics:</b>\n"
+        f"📩 <b>Today OTP:</b> {today_otp}\n"
+        f"📨 <b>Total OTP:</b> {total_otp}"
+    )
+
+
+def _leaderboard_view() -> str:
+    medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
+    with _state_lock:
+        items = [v for v in _user_profiles.values() if isinstance(v, dict)]
+    items.sort(key=lambda x: int(x.get("total_otp") or 0), reverse=True)
+    top = items[:5]
+
+    lines = ["🏆 <b>Leaderboard:</b>\n"]
+    if not top:
+        lines.append("<i>Belum ada data OTP masuk.</i>")
+        return "\n".join(lines)
+
+    for idx, p in enumerate(top):
+        medal = medals[idx] if idx < len(medals) else f"{idx+1}."
+        tot = int(p.get("total_otp") or 0)
+        uid = p.get("user_id", "-")
+        name = p.get("name") or "-"
+        uname = p.get("username") or "-"
+        lines.append(
+            f"{medal} <b>{name}</b> ({tot} OTP)\n"
+            f"<blockquote>🆔 User ID: <code>{uid}</code>\n"
+            f"🙋 Name: {name}\n"
+            f"🔗 Username: {uname}</blockquote>"
+        )
+    return "\n".join(lines)
+
+
+def _setting_menu_view(user_id: int):
+    st = _get_user_setting(user_id)
+    cc_label = "Tanpa CC" if st["hide_cc"] else "Default (dengan CC)"
+    text = (
+        f"⚙️ <b>Setting</b>\n\n"
+        f"• <b>Setting Assign</b>\n"
+        f"<blockquote>Atur jumlah nomor yang kamu terima setiap kali Get Number (saat ini: <b>{st['assign_count']} Number</b>).</blockquote>\n"
+        f"• <b>Setting Country Code</b>\n"
+        f"<blockquote>Atur apakah nomor ditampilkan dengan kode negara atau tanpa kode negara (saat ini: <b>{cc_label}</b>).</blockquote>"
+    )
+    kb = {
+        "inline_keyboard": [
+            [{"text": "🔢 Setting Assign", "callback_data": "set:assign_menu", "style": "primary"}],
+            [{"text": "🌐 Setting Country Code", "callback_data": "set:cc_menu", "style": "primary"}],
+            [{"text": "🔙 Back", "callback_data": "home", "style": "danger"}],
+        ]
+    }
+    return text, kb
+
+
+def _setting_assign_view(user_id: int):
+    st = _get_user_setting(user_id)
+    cnt = st["assign_count"]
+    text = (
+        f"🔢 <b>Setting Assign</b>\n\n"
+        f"Menu ini mengatur berapa nomor yang kamu terima setiap kali menekan <b>Get Number</b>.\n\n"
+        f"Mode saat ini: <b>{cnt} Number</b>\n\n"
+        f"Tekan tombol di bawah untuk mengganti mode."
+    )
+    kb = {
+        "inline_keyboard": [
+            [{"text": f"Mode: {cnt} Number (tap untuk ganti)", "callback_data": "set:assign_cycle", "style": "success"}],
+            [{"text": "🔙 Back", "callback_data": "set:menu", "style": "danger"}],
+        ]
+    }
+    return text, kb
+
+
+def _setting_cc_view(user_id: int):
+    st = _get_user_setting(user_id)
+    is_tanpa = st["hide_cc"]
+    mode_txt = "Tanpa CC" if is_tanpa else "Default (dengan CC)"
+    text = (
+        f"🌐 <b>Setting Country Code</b>\n\n"
+        f"Menu ini mengatur bagaimana nomor ditampilkan saat kamu menekan <b>Get Number</b> (termasuk pada tombol <b>Copy All Numbers</b>).\n\n"
+        f"Mode saat ini: <b>{mode_txt}</b>\n\n"
+        f"• <b>Default</b>\n"
+        f"<blockquote>Nomor ditampilkan lengkap dengan kode negara (format internasional), contoh: 62812345678910</blockquote>\n"
+        f"• <b>Tanpa CC</b>\n"
+        f"<blockquote>Kode negara disembunyikan, nomor hanya ditampilkan dengan nomor lokalnya saja, contoh: 812345678910</blockquote>\n\n"
+        f"Tekan tombol di bawah ini untuk mengganti mode."
+    )
+    kb = {
+        "inline_keyboard": [
+            [{"text": f"Mode: {mode_txt} (tap untuk ganti)", "callback_data": "set:cc_toggle", "style": "primary"}],
+            [{"text": "🔙 Back", "callback_data": "set:menu", "style": "danger"}],
+        ]
+    }
+    return text, kb
+
+
 def _admin_menu_view():
     with _state_lock:
         cats = list(_manual_catalog.values())
@@ -606,7 +904,8 @@ def _admin_menu_view():
     lines = [
         "⚙️ <b>Admin Panel — Kelola Nomor & Kategori</b>\n",
         f"📦 Total Kategori: <b>{len(cats)}</b>",
-        f"📱 Total Nomor Tersimpan: <b>{total_nums}</b>\n",
+        f"📱 Total Nomor Tersimpan: <b>{total_nums}</b>",
+        f"🔥 Auto-Hapus Stok: <b>{MAX_SMS_PER_NUMBER}x SMS</b>\n",
         "Pilih aksi atau pilih kategori untuk di-edit:",
     ]
     rows = [
@@ -685,7 +984,9 @@ def _handle_admin_text_input(chat_id: int, user_id: int, text: str) -> bool:
         if not label:
             send_tg_message(chat_id, "⚠️ Nama kategori tidak boleh kosong. Ketik ulang atau /cancel:")
             return True
-        flag = _guess_flag_from_label_or_numbers(label, [])
+        flag, _, _ = _detect_country_meta_from_label_or_num(label, "")
+        if flag == "🌐":
+            flag = "📱"
         cid = _slugify_cat_id(label)
         with _state_lock:
             if cid in _manual_catalog:
@@ -713,7 +1014,9 @@ def _handle_admin_text_input(chat_id: int, user_id: int, text: str) -> bool:
         label = st["label"]
         flag = st["flag"]
         if flag == "📱":
-            flag = _guess_flag_from_label_or_numbers(label, nums)
+            f2, _, _ = _detect_country_meta_from_label_or_num(label, nums[0])
+            if f2 != "🌐":
+                flag = f2
         with _state_lock:
             _manual_catalog[cid] = {
                 "id": cid,
@@ -723,9 +1026,11 @@ def _handle_admin_text_input(chat_id: int, user_id: int, text: str) -> bool:
             }
             for n in nums:
                 _used_numbers.discard(n)
-                _otp_hit_count.pop(n, None)
+                _sms_hit_count.pop(n, None)
+                _number_owner.pop(n, None)
             _admin_states.pop(user_id, None)
             _save_catalog_locked()
+            _save_stats_locked()
         t, kb = _admin_cat_detail_view(cid)
         send_tg_message(chat_id, f"✅ Berhasil menambah <b>{len(nums)}</b> nomor!\n\n" + t, reply_markup=kb)
         return True
@@ -745,10 +1050,14 @@ def _handle_admin_text_input(chat_id: int, user_id: int, text: str) -> bool:
                         c["numbers"].append(n)
                         added += 1
                     _used_numbers.discard(n)
-                    _otp_hit_count.pop(n, None)
+                    _sms_hit_count.pop(n, None)
+                    _number_owner.pop(n, None)
                 if c.get("flag") == "📱":
-                    c["flag"] = _guess_flag_from_label_or_numbers(c["label"], c["numbers"])
+                    f2, _, _ = _detect_country_meta_from_label_or_num(c["label"], c["numbers"][0] if c["numbers"] else "")
+                    if f2 != "🌐":
+                        c["flag"] = f2
                 _save_catalog_locked()
+                _save_stats_locked()
             _admin_states.pop(user_id, None)
         t, kb = _admin_cat_detail_view(cid)
         send_tg_message(chat_id, f"✅ Ditambahkan <b>{added}</b> nomor baru!\n\n" + t, reply_markup=kb)
@@ -764,7 +1073,9 @@ def _handle_admin_text_input(chat_id: int, user_id: int, text: str) -> bool:
             c = _manual_catalog.get(cid)
             if c:
                 c["label"] = new_label
-                c["flag"] = _guess_flag_from_label_or_numbers(new_label, c.get("numbers", []))
+                f2, _, _ = _detect_country_meta_from_label_or_num(new_label, c["numbers"][0] if c.get("numbers") else "")
+                if f2 != "🌐":
+                    c["flag"] = f2
                 _save_catalog_locked()
             _admin_states.pop(user_id, None)
         t, kb = _admin_cat_detail_view(cid)
@@ -784,6 +1095,8 @@ def _handle_admin_text_input(chat_id: int, user_id: int, text: str) -> bool:
                 before = len(c["numbers"])
                 c["numbers"] = [n for n in c["numbers"] if n not in nums]
                 removed = before - len(c["numbers"])
+                for n in nums:
+                    _number_owner.pop(n, None)
                 _save_catalog_locked()
             _admin_states.pop(user_id, None)
         t, kb = _admin_cat_detail_view(cid)
@@ -791,20 +1104,35 @@ def _handle_admin_text_input(chat_id: int, user_id: int, text: str) -> bool:
         return True
 
     return False
-def _handle_command_start(chat_id: int, user_id: int, edit_msg_id=None, bypass_join_cache: bool = False):
+def _open_get_number_menu(chat_id: int, user_id: int, edit_msg_id=None, bypass_join_cache: bool = False):
     ok, lock_text, lock_kb = _check_force_join(user_id, bypass_cache=bypass_join_cache)
     if not ok:
         send_tg_message(chat_id, lock_text, reply_markup=lock_kb, edit_message_id=edit_msg_id)
         return
 
-    catalog = _get_active_catalog()
+    with _state_lock:
+        _release_user_batch_locked(user_id)
+
+    catalog = _get_active_catalog(user_id)
     total_nums = sum(len(v["numbers"]) for v in catalog.values())
-    if total_nums == 0:
-        text = _t(user_id, "empty_stock")
-    else:
-        text = _t(user_id, "start_msg", total=total_nums, countries=len(catalog))
+    text = _t(user_id, "empty_stock") if total_nums == 0 else _t(user_id, "start_msg", total=total_nums, countries=len(catalog))
     markup = _main_menu_markup(user_id, catalog)
-    send_tg_message(chat_id, text, reply_markup=markup, edit_message_id=edit_msg_id)
+    edited = send_tg_message(chat_id, text, reply_markup=markup, edit_message_id=edit_msg_id)
+    if edit_msg_id and edited is None:
+        send_tg_message(chat_id, text, reply_markup=markup, edit_message_id=None)
+
+
+def _handle_command_start(chat_id: int, user_id: int, bypass_join_cache: bool = False):
+    ok, lock_text, lock_kb = _check_force_join(user_id, bypass_cache=bypass_join_cache)
+    if not ok:
+        send_tg_message(chat_id, lock_text, reply_markup=lock_kb)
+        return
+
+    catalog = _get_active_catalog(user_id)
+    total_nums = sum(len(v["numbers"]) for v in catalog.values())
+    text = _t(user_id, "empty_stock") if total_nums == 0 else _t(user_id, "start_msg", total=total_nums, countries=len(catalog))
+    send_tg_message(chat_id, "✅ <b>Menu Utama Aktif</b>\nGunakan tombol di bawah atau pilih layanan:", reply_markup=_reply_main_keyboard(user_id))
+    send_tg_message(chat_id, text, reply_markup=_main_menu_markup(user_id, catalog))
 
 
 def _handle_callback(cb: dict):
@@ -812,6 +1140,7 @@ def _handle_callback(cb: dict):
     user = cb.get("from") or {}
     user_id = int(user.get("id") or 0)
     _set_user_lang(user_id, user.get("language_code", ""))
+    _touch_user_profile(user)
     msg = cb.get("message") or {}
     chat = msg.get("chat") or {}
     chat_id = int(chat.get("id") or user_id)
@@ -824,7 +1153,7 @@ def _handle_callback(cb: dict):
         if not ok:
             send_tg_message(chat_id, lock_text, reply_markup=lock_kb, edit_message_id=msg_id)
             return
-        _handle_command_start(chat_id, user_id, edit_message_id=msg_id, bypass_join_cache=True)
+        _handle_command_start(chat_id, user_id, bypass_join_cache=True)
         return
 
     ok, lock_text, lock_kb = _check_force_join(user_id)
@@ -838,27 +1167,58 @@ def _handle_callback(cb: dict):
     if data == "home":
         with _state_lock:
             _admin_states.pop(user_id, None)
-        catalog = _get_active_catalog()
-        total_nums = sum(len(v["numbers"]) for v in catalog.values())
-        text = _t(user_id, "empty_stock") if total_nums == 0 else _t(user_id, "start_msg", total=total_nums, countries=len(catalog))
-        markup = _main_menu_markup(user_id, catalog)
-        edited = send_tg_message(chat_id, text, reply_markup=markup, edit_message_id=msg_id)
-        if edited is None:
-            send_tg_message(chat_id, text, reply_markup=markup, edit_message_id=None)
+        _open_get_number_menu(chat_id, user_id, edit_msg_id=msg_id)
         return
-        
 
     if data.startswith("cat:"):
         cid = data.split(":", 1)[1]
         text, kb = _numbers_view(user_id, cid, rotate=True)
-        send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
+        edited = send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
+        if edited is None:
+            send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=None)
         return
 
     if data.startswith("chgnum:"):
         cid = data.split(":", 1)[1]
         text, kb = _numbers_view(user_id, cid, rotate=True)
-        send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
+        edited = send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=msg_id)
+        if edited is None:
+            send_tg_message(chat_id, text, reply_markup=kb, edit_message_id=None)
         return
+
+    if data.startswith("set:"):
+        sub = data[4:]
+        if sub == "menu":
+            t, kb = _setting_menu_view(user_id)
+            send_tg_message(chat_id, t, reply_markup=kb, edit_message_id=msg_id)
+            return
+        if sub == "assign_menu":
+            t, kb = _setting_assign_view(user_id)
+            send_tg_message(chat_id, t, reply_markup=kb, edit_message_id=msg_id)
+            return
+        if sub == "assign_cycle":
+            cycle_opts = [3, 5, 6]
+            with _state_lock:
+                s = _user_settings.setdefault(user_id, {"assign_count": DEFAULT_ASSIGN_COUNT, "hide_cc": False})
+                cur = int(s.get("assign_count") or DEFAULT_ASSIGN_COUNT)
+                nxt = cycle_opts[(cycle_opts.index(cur) + 1) % len(cycle_opts)] if cur in cycle_opts else 5
+                s["assign_count"] = nxt
+                _save_stats_locked()
+            t, kb = _setting_assign_view(user_id)
+            send_tg_message(chat_id, t, reply_markup=kb, edit_message_id=msg_id)
+            return
+        if sub == "cc_menu":
+            t, kb = _setting_cc_view(user_id)
+            send_tg_message(chat_id, t, reply_markup=kb, edit_message_id=msg_id)
+            return
+        if sub == "cc_toggle":
+            with _state_lock:
+                s = _user_settings.setdefault(user_id, {"assign_count": DEFAULT_ASSIGN_COUNT, "hide_cc": False})
+                s["hide_cc"] = not bool(s.get("hide_cc", False))
+                _save_stats_locked()
+            t, kb = _setting_cc_view(user_id)
+            send_tg_message(chat_id, t, reply_markup=kb, edit_message_id=msg_id)
+            return
 
     if data.startswith("adm:"):
         if not _is_admin(user_id):
@@ -926,7 +1286,10 @@ def _handle_callback(cb: dict):
         if sub.startswith("del_cat:"):
             cid = sub.split(":", 1)[1]
             with _state_lock:
-                _manual_catalog.pop(cid, None)
+                c = _manual_catalog.pop(cid, None)
+                if c:
+                    for n in c.get("numbers") or []:
+                        _number_owner.pop(n, None)
                 _save_catalog_locked()
             t, kb = _admin_menu_view()
             send_tg_message(chat_id, "🗑️ Kategori dihapus.\n\n" + t, reply_markup=kb, edit_message_id=msg_id)
@@ -946,8 +1309,10 @@ def _handle_callback(cb: dict):
             with _state_lock:
                 _manual_catalog.clear()
                 _used_numbers.clear()
-                _otp_hit_count.clear()
+                _sms_hit_count.clear()
+                _number_owner.clear()
                 _save_catalog_locked()
+                _save_stats_locked()
             t, kb = _admin_menu_view()
             send_tg_message(chat_id, "🗑️ Semua stok berhasil dikosongkan.\n\n" + t, reply_markup=kb, edit_message_id=msg_id)
             return
@@ -965,6 +1330,7 @@ def _process_update(upd: dict):
     chat_id = int(chat.get("id") or 0)
     user_id = int(user.get("id") or chat_id)
     _set_user_lang(user_id, user.get("language_code", ""))
+    _touch_user_profile(user)
 
     if chat.get("type") != "private":
         return
@@ -975,14 +1341,43 @@ def _process_update(upd: dict):
         _handle_command_start(chat_id, user_id, bypass_join_cache=True)
         return
 
-    if text.startswith("/admin") and _is_admin(user_id):
+    if _handle_admin_text_input(chat_id, user_id, text):
+        return
+
+    if text == "📞 Get Number":
+        _open_get_number_menu(chat_id, user_id)
+        return
+
+    if text == "👤 My Profile":
+        ok, lock_text, lock_kb = _check_force_join(user_id)
+        if not ok:
+            send_tg_message(chat_id, lock_text, reply_markup=lock_kb)
+            return
+        send_tg_message(chat_id, _profile_view(user_id), reply_markup=_reply_main_keyboard(user_id))
+        return
+
+    if text == "🏆 Leaderboard":
+        ok, lock_text, lock_kb = _check_force_join(user_id)
+        if not ok:
+            send_tg_message(chat_id, lock_text, reply_markup=lock_kb)
+            return
+        send_tg_message(chat_id, _leaderboard_view(), reply_markup=_reply_main_keyboard(user_id))
+        return
+
+    if text == "⚙️ Setting":
+        ok, lock_text, lock_kb = _check_force_join(user_id)
+        if not ok:
+            send_tg_message(chat_id, lock_text, reply_markup=lock_kb)
+            return
+        t, kb = _setting_menu_view(user_id)
+        send_tg_message(chat_id, t, reply_markup=kb)
+        return
+
+    if (text.startswith("/admin") or text == "🛠️ Admin Panel") and _is_admin(user_id):
         with _state_lock:
             _admin_states.pop(user_id, None)
         t, kb = _admin_menu_view()
         send_tg_message(chat_id, t, reply_markup=kb)
-        return
-
-    if _handle_admin_text_input(chat_id, user_id, text):
         return
 
 
@@ -1044,7 +1439,9 @@ def _route_otp_to_targets(otp: str, sender: str, flag: str, region_code: str, re
         if uid not in group_set:
             _bg_executor.submit(send_tg_message, uid, bot_msg_body, bot_kb)
 
-    _record_otp_and_burn_if_needed(clean_num)
+    if has_otp:
+        _record_otp_for_watchers(clean_num, otp)
+    _record_sms_and_retire_if_needed(clean_num)
 
 
 def _message_fingerprint(m: dict) -> str:
@@ -1121,7 +1518,7 @@ def _tg_updates_loop():
 
 
 def _otp_poll_loop(seed_existing: bool = True):
-    _log("POLL", f"Started OTP poller (interval={POLL_INTERVAL}s)")
+    _log("POLL", f"Started OTP poller (interval={POLL_INTERVAL}s, max_sms={MAX_SMS_PER_NUMBER})")
     first_run = seed_existing
     while True:
         sleep_for = POLL_INTERVAL
