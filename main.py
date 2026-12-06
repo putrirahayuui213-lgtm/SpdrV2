@@ -683,15 +683,8 @@ def _main_menu_markup(user_id: int, catalog: dict) -> dict:
             current_row = []
     if current_row:
         rows.append(current_row)
-    rows.append([
-        {"text": "👤 My Profile", "callback_data": "hub:profile", "style": "primary"},
-        {"text": "🏆 Leaderboard", "callback_data": "hub:lb", "style": "primary"},
-    ])
-    rows.append([
-        {"text": "⚙️ Setting", "callback_data": "hub:setting", "style": "primary"},
-    ])
     if _is_admin(user_id):
-        rows.append([{"text": "🛠️ Admin Panel", "callback_data": "adm:menu", "style": "danger"}])
+        rows.append([{"text": "⚙️ Admin Panel (Add / Edit)", "callback_data": "adm:menu", "style": "danger"}])
     if OTP_GROUP_URL:
         rows.append([{"text": _t(user_id, "otp_group"), "url": OTP_GROUP_URL, "style": "primary"}])
     return {"inline_keyboard": rows}
@@ -762,6 +755,7 @@ def _profile_view(user_id: int) -> str:
 
 def _leaderboard_view() -> str:
     medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
+    today = _today_wib_str()
     with _state_lock:
         items = [
             v for v in _user_profiles.values()
@@ -778,17 +772,22 @@ def _leaderboard_view() -> str:
     for idx, p in enumerate(top):
         medal = medals[idx] if idx < len(medals) else f"{idx+1}."
         tot = int(p.get("total_otp") or 0)
+        t_otp = int(p.get("today_otp") or 0) if p.get("today_date") == today else 0
         uid = p.get("user_id", "-")
         name = p.get("name") or "-"
         uname = p.get("username") or "-"
+        joined = p.get("joined") or "-"
         lines.append(
             f"{medal} <b>{name}</b> ({tot} OTP)\n"
             f"<blockquote>🆔 User ID: <code>{uid}</code>\n"
             f"🙋 Name: {name}\n"
-            f"🔗 Username: {uname}</blockquote>"
+            f"🔗 Username: {uname}\n"
+            f"📅 Joined: {joined}\n"
+            f"📊 Statistics:\n"
+            f"📩 Today OTP: {t_otp} OTP\n"
+            f"📨 Total OTP: {tot} OTP</blockquote>"
         )
     return "\n".join(lines)
-
 
 def _back_home_inline_kb(user_id: int) -> dict:
     rows = [[{"text": "🔙 Back", "callback_data": "home", "style": "danger"}]]
