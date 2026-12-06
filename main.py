@@ -1067,7 +1067,7 @@ def _handle_admin_text_input(chat_id: int, user_id: int, text: str) -> bool:
 def _open_get_number_menu(chat_id: int, user_id: int, edit_msg_id=None, bypass_join_cache: bool = False):
     ok, lock_text, lock_kb = _check_force_join(user_id, bypass_cache=bypass_join_cache)
     if not ok:
-        send_tg_message(chat_id, lock_text, reply_markup=lock_kb, edit_message_id=edit_msg_id)
+        send_tg_message(chat_id, lock_text, reply_markup=lock_kb, edit_message_id=None)
         return
 
     with _state_lock:
@@ -1077,9 +1077,11 @@ def _open_get_number_menu(chat_id: int, user_id: int, edit_msg_id=None, bypass_j
     total_nums = sum(len(v["numbers"]) for v in catalog.values())
     text = _t(user_id, "empty_stock") if total_nums == 0 else _t(user_id, "start_msg", total=total_nums, countries=len(catalog))
     markup = _main_menu_markup(user_id, catalog)
-    edited = send_tg_message(chat_id, text, reply_markup=markup, edit_message_id=edit_msg_id)
-    if edit_msg_id and edited is None:
-        send_tg_message(chat_id, text, reply_markup=markup, edit_message_id=None)
+
+    if edit_msg_id:
+        _tg_call("deleteMessage", {"chat_id": chat_id, "message_id": edit_msg_id}, timeout=4)
+
+    send_tg_message(chat_id, text, reply_markup=markup, edit_message_id=None)
 
 
 def _handle_command_start(chat_id: int, user_id: int, bypass_join_cache: bool = False):
@@ -1097,6 +1099,7 @@ def _handle_command_start(chat_id: int, user_id: int, bypass_join_cache: bool = 
 
 def _handle_callback(cb: dict):
     cb_id = cb.get("id", "")
+    answer_callback(cb_id)
     user = cb.get("from") or {}
     user_id = int(user.get("id") or 0)
     _set_user_lang(user_id, user.get("language_code", ""))
