@@ -109,7 +109,6 @@ APP_INFO = [
     (("gopay", "gojek"), "🟢", "GOPAY"),
     (("shopee",), "🧡", "SPX"),
 ]
-
 _tg_session = requests.Session()
 _tg_session.mount("https://", HTTPAdapter(pool_connections=16, pool_maxsize=32, max_retries=0))
 
@@ -393,6 +392,24 @@ def _reply_main_keyboard(user_id: int) -> dict:
     }
 
 
+def _home_hub_markup(user_id: int) -> dict:
+    rows = [
+        [
+            {"text": "📞 Get Number", "callback_data": "hub:get_num", "style": "success"},
+            {"text": "👤 My Profile", "callback_data": "hub:profile", "style": "primary"},
+        ],
+        [
+            {"text": "🏆 Leaderboard", "callback_data": "hub:lb", "style": "primary"},
+            {"text": "⚙️ Setting", "callback_data": "hub:setting", "style": "primary"},
+        ],
+    ]
+    if _is_admin(user_id):
+        rows.append([{"text": "🛠️ Admin Panel", "callback_data": "adm:menu", "style": "danger"}])
+    if OTP_GROUP_URL:
+        rows.append([{"text": _t(user_id, "otp_group"), "url": OTP_GROUP_URL, "style": "primary"}])
+    return {"inline_keyboard": rows}
+
+
 def _parse_chat_target(raw: str):
     val = (raw or "").strip()
     if not val:
@@ -427,75 +444,6 @@ def _required_group_chat():
 
 def _required_channel_chat():
     return _parse_chat_target(REQUIRED_CHANNEL_ID_RAW) if REQUIRED_CHANNEL_ID_RAW else None
-
-
-def extract_otp(text: str) -> str:
-    if not text:
-        return "-"
-    match_g = re.search(r"\bG-(\d{4,8})\b", text, re.IGNORECASE)
-    if match_g:
-        return match_g.group(1)
-    match_dash = re.search(r"\b(\d{3}-\d{3})\b", text)
-    if match_dash:
-        return match_dash.group(1)
-    match_code_label = re.search(
-        r"(?:code|otp|pin|codigo)[^\d]{0,15}(\d{3}[-\s]?\d{3}|\d{4,8})",
-        text,
-        re.IGNORECASE,
-    )
-    if match_code_label:
-        return match_code_label.group(1)
-    match_digits = re.search(r"\b(\d{4,8})\b", text)
-    if match_digits:
-        return match_digits.group(1)
-    return "-"
-
-
-def detect_country_meta(num_str: str):
-    digits = _clean_digits(num_str)
-    for code in sorted(COUNTRY_INFO.keys(), key=len, reverse=True):
-        if digits.startswith(code):
-            return COUNTRY_INFO[code]
-    return ("🌐", "Unknown", "INTL")
-
-
-def detect_app_meta(sms_text: str, sender: str = ""):
-    bracket_match = re.search(r"\[([^\[\]]{2,25})\]", sms_text or "")
-    haystack = f"{bracket_match.group(1) if bracket_match else ''} {sender} {sms_text}".lower()
-    for keywords, icon, tag in APP_INFO:
-        if any(re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", haystack) for kw in keywords):
-            return icon, tag
-    if bracket_match:
-        raw_tag = re.sub(r"[^A-Za-z0-9]", "", bracket_match.group(1)).upper()[:6]
-        if raw_tag:
-            return "📱", raw_tag
-    if sender:
-        clean_sender = re.sub(r"[^A-Za-z0-9]", "", sender).upper()[:6]
-        if clean_sender:
-            return "📩", clean_sender
-    return "📩", "SMS"
-
-
-def build_otp_message(otp: str, svc: dict, flag: str, country: str, region_code: str, masked_num: str, sms_text: str = "") -> str:
-    raw_num = _clean_digits(masked_num)
-    phone_formatted = f"<b>{raw_num[:4]}•🕷️•{raw_num[-4:]}</b>" if len(raw_num) >= 8 else f"<b>{raw_num}</b>"
-    prefix = raw_num[:6] if len(raw_num) >= 6 else raw_num
-    clean_sms = (sms_text or "").replace("<#>", "").strip()
-    return (
-        f"¤ {flag} <b>{region_code}</b> ¤ {phone_formatted} ¤\n"
-        f"<b>Prefix:</b> <tg-spoiler>{prefix}</tg-spoiler>\n"
-        f"<blockquote>{clean_sms}</blockquote>"
-    )
-
-
-def build_bot_simple_otp_message(otp: str, sender: str, flag: str, region_code: str, num_str: str, sms_text: str) -> str:
-    raw_num = _clean_digits(num_str)
-    clean_sms = (sms_text or "").replace("<#>", "").strip()
-    app_icon, _ = detect_app_meta(clean_sms, sender)
-    return (
-        f"{app_icon} #{region_code} {flag} <code>{raw_num}</code>\n"
-        f"🔑 OTP: <code>{otp}</code>"
-    )
 
 
 def _tg_call(method: str, payload: dict, timeout: int = 5):
@@ -546,8 +494,6 @@ def answer_callback(callback_id: str, text: str = ""):
     if not callback_id:
         return
     _tg_call("answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:180], "show_alert": False}, timeout=4)
-
-
 def _is_member_of_chat(chat_target, user_id: int) -> bool:
     if not chat_target or not user_id:
         return True
@@ -663,11 +609,9 @@ def _record_otp_for_watchers(recipient: str, otp: str):
         return
     today = _today_wib_str()
     with _state_lock:
-        watchers = list(_number_watchers.get(clean_num) or set())
-        owner = _number_owner.get(clean_num)
-        targets = set(watchers)
-        if owner:
-            targets.add(owner)
+        targets = set(_number_watchers.get(clean_num) or set())
+        if not targets:
+            return
         for uid in targets:
             prof = _user_profiles.get(str(uid))
             if isinstance(prof, dict):
@@ -739,8 +683,15 @@ def _main_menu_markup(user_id: int, catalog: dict) -> dict:
             current_row = []
     if current_row:
         rows.append(current_row)
+    rows.append([
+        {"text": "👤 My Profile", "callback_data": "hub:profile", "style": "primary"},
+        {"text": "🏆 Leaderboard", "callback_data": "hub:lb", "style": "primary"},
+    ])
+    rows.append([
+        {"text": "⚙️ Setting", "callback_data": "hub:setting", "style": "primary"},
+    ])
     if _is_admin(user_id):
-        rows.append([{"text": "⚙️ Admin Panel (Add / Edit)", "callback_data": "adm:menu", "style": "danger"}])
+        rows.append([{"text": "🛠️ Admin Panel", "callback_data": "adm:menu", "style": "danger"}])
     if OTP_GROUP_URL:
         rows.append([{"text": _t(user_id, "otp_group"), "url": OTP_GROUP_URL, "style": "primary"}])
     return {"inline_keyboard": rows}
@@ -812,13 +763,16 @@ def _profile_view(user_id: int) -> str:
 def _leaderboard_view() -> str:
     medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
     with _state_lock:
-        items = [v for v in _user_profiles.values() if isinstance(v, dict)]
+        items = [
+            v for v in _user_profiles.values()
+            if isinstance(v, dict) and int(v.get("total_otp") or 0) > 0
+        ]
     items.sort(key=lambda x: int(x.get("total_otp") or 0), reverse=True)
     top = items[:5]
 
     lines = ["🏆 <b>Leaderboard:</b>\n"]
     if not top:
-        lines.append("<i>Belum ada data OTP masuk.</i>")
+        lines.append("<i>Belum ada user yang mendapatkan OTP.</i>")
         return "\n".join(lines)
 
     for idx, p in enumerate(top):
@@ -834,6 +788,13 @@ def _leaderboard_view() -> str:
             f"🔗 Username: {uname}</blockquote>"
         )
     return "\n".join(lines)
+
+
+def _back_home_inline_kb(user_id: int) -> dict:
+    rows = [[{"text": "🔙 Back", "callback_data": "home", "style": "danger"}]]
+    if _is_admin(user_id):
+        rows.insert(0, [{"text": "🛠️ Admin Panel", "callback_data": "adm:menu", "style": "primary"}])
+    return {"inline_keyboard": rows}
 
 
 def _setting_menu_view(user_id: int):
@@ -1131,7 +1092,7 @@ def _handle_command_start(chat_id: int, user_id: int, bypass_join_cache: bool = 
     catalog = _get_active_catalog(user_id)
     total_nums = sum(len(v["numbers"]) for v in catalog.values())
     text = _t(user_id, "empty_stock") if total_nums == 0 else _t(user_id, "start_msg", total=total_nums, countries=len(catalog))
-    send_tg_message(chat_id, "✅ <b>Menu Utama Aktif</b>\nGunakan tombol di bawah atau pilih layanan:", reply_markup=_reply_main_keyboard(user_id))
+    send_tg_message(chat_id, "✅ <b>Menu Utama Aktif</b>", reply_markup=_reply_main_keyboard(user_id))
     send_tg_message(chat_id, text, reply_markup=_main_menu_markup(user_id, catalog))
 
 
@@ -1167,8 +1128,24 @@ def _handle_callback(cb: dict):
     if data == "home":
         with _state_lock:
             _admin_states.pop(user_id, None)
-        _open_get_number_menu(chat_id, user_id, edit_msg_id=msg_id)
+        _open_get_number_menu(chat_id, user_id, edit_message_id=msg_id)
         return
+
+    if data.startswith("hub:"):
+        sub = data[4:]
+        if sub == "get_num":
+            _open_get_number_menu(chat_id, user_id, edit_message_id=msg_id)
+            return
+        if sub == "profile":
+            send_tg_message(chat_id, _profile_view(user_id), reply_markup=_back_home_inline_kb(user_id), edit_message_id=msg_id)
+            return
+        if sub == "lb":
+            send_tg_message(chat_id, _leaderboard_view(), reply_markup=_back_home_inline_kb(user_id), edit_message_id=msg_id)
+            return
+        if sub == "setting":
+            t, kb = _setting_menu_view(user_id)
+            send_tg_message(chat_id, t, reply_markup=kb, edit_message_id=msg_id)
+            return
 
     if data.startswith("cat:"):
         cid = data.split(":", 1)[1]
@@ -1353,7 +1330,7 @@ def _process_update(upd: dict):
         if not ok:
             send_tg_message(chat_id, lock_text, reply_markup=lock_kb)
             return
-        send_tg_message(chat_id, _profile_view(user_id), reply_markup=_reply_main_keyboard(user_id))
+        send_tg_message(chat_id, _profile_view(user_id), reply_markup=_back_home_inline_kb(user_id))
         return
 
     if text == "🏆 Leaderboard":
@@ -1361,7 +1338,7 @@ def _process_update(upd: dict):
         if not ok:
             send_tg_message(chat_id, lock_text, reply_markup=lock_kb)
             return
-        send_tg_message(chat_id, _leaderboard_view(), reply_markup=_reply_main_keyboard(user_id))
+        send_tg_message(chat_id, _leaderboard_view(), reply_markup=_back_home_inline_kb(user_id))
         return
 
     if text == "⚙️ Setting":
