@@ -838,8 +838,15 @@ def _handle_callback(cb: dict):
     if data == "home":
         with _state_lock:
             _admin_states.pop(user_id, None)
-        _handle_command_start(chat_id, user_id, edit_message_id=msg_id)
+        catalog = _get_active_catalog()
+        total_nums = sum(len(v["numbers"]) for v in catalog.values())
+        text = _t(user_id, "empty_stock") if total_nums == 0 else _t(user_id, "start_msg", total=total_nums, countries=len(catalog))
+        markup = _main_menu_markup(user_id, catalog)
+        edited = send_tg_message(chat_id, text, reply_markup=markup, edit_message_id=msg_id)
+        if edited is None:
+            send_tg_message(chat_id, text, reply_markup=markup, edit_message_id=None)
         return
+        
 
     if data.startswith("cat:"):
         cid = data.split(":", 1)[1]
