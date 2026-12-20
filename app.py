@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 import re
+import sqlite3
 import threading
 import time
 from fastapi import FastAPI, Header, HTTPException
@@ -11,8 +12,10 @@ from requests.adapters import HTTPAdapter
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHECK_API_KEY = os.getenv("CHECK_API_KEY", "").strip()
+DB_PATH = os.getenv("DETECTOR_DB", "detector_state.db").strip()
 MAX_BATCH = max(1, min(50, int(os.getenv("MAX_BATCH", "20"))))
 MAX_RETRY = max(1, int(os.getenv("MAX_RETRY", "3")))
+QUEUE_CLAIM_TTL = max(15, int(os.getenv("QUEUE_CLAIM_TTL", "120")))
 
 TG_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
@@ -23,16 +26,57 @@ executor = ThreadPoolExecutor(max_workers=10)
 lock = threading.Lock()
 USER_STATE = {}      # user_id -> {"mode": "await_batch"}
 JOBS = {}            # job_id -> {"user_id": int, "failed": list[str], "retry": int}
-BLOCKED_CACHE = set()
-COOLDOWN_CACHE = {}
+QUEUE_ITEMS = {}     # phone -> {"status": "pending"|"claimed", "claimed_at": float, "job_id": str}
 OFFSET = 0
 _worker_started = False
 
-app = FastAPI(title="Spider Detek Single Service")
+FAQ_TEXT = (
+    "❓ <b>Pertanyaan Umum Deteksi</b>\n\n"
+    "<b>1. Status Ready tapi masih jam?</b>\n"
+    "<blockquote>Kemungkinan nomor ditabrak pihak lain yang ikut request OTP "
+    "bersamaan, sehingga cooldown SMS ter-reset. Segera pakai setelah muncul Ready.</blockquote>\n\n"
+    "<b>2. Status Ready tapi OTP SMS 2–5 menit?</b>\n"
+    "<blockquote>Wajar terjadi saat request perangkat memicu cooldown baru "
+    "dari sisi pengirim.</blockquote>\n\n"
+    "<b>3. Kenapa hasil masih 'Belum ada data dari worker'?</b>\n"
+    "<blockquote>Karena <code>worker_probe.py</code> belum mengirim hasil ke "
+    "<code>/report</code>. Tidak ada timer palsu yang dikarang bot.</blockquote>"
+)
+
+app = FastAPI(title="Spider Detek Jalur 1")
 
 
 class CheckRequest(BaseModel):
     phone: str
+
+
+class ReportRequest(BaseModel):
+    phone: str
+    status: str  # ready | cooldown | blocked | error
+    detail: str = ""
+    retry_after_sec: int = 0
+    job_id: str = ""
+
+
+class EnqueueRequest(BaseModel):
+    phones: list[str]
+    job_id: str = ""
+
+
+def _db():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS phone_status (
+            phone TEXT PRIMARY KEY,
+            status TEXT NOT NULL,
+            detail TEXT NOT NULL,
+            expire_at REAL NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL
+        )
+        """
+    )
+    return conn
 
 
 def clean_phone(raw: str) -> str:
@@ -51,35 +95,94 @@ def parse_phones(text: str) -> list[str]:
     return out
 
 
-def check_upstream_status(phone_e164: str) -> dict:
-    # Ganti bagian ini dengan koneksi asli milikmu; tanpa fallback timer palsu.
-    return {
-        "status": "error",
-        "detail": "Upstream checker belum dikonfigurasi",
-        "retry_after_sec": 0,
-    }
+def format_duration(sec: int) -> str:
+    sec = max(0, int(sec))
+    h = sec // 3600
+    m = (sec % 3600) // 60
+    if h and m:
+        return f"{h} jam {m} menit"
+    if h:
+        return f"{h} jam"
+    if m:
+        return f"{m} menit"
+    return f"{sec} detik"
 
 
-def check_number_local(phone: str) -> dict:
-    res = check_upstream_status(f"+{phone}")
-    status = str(res.get("status") or "error").lower()
-    detail = str(res.get("detail") or status)
-    retry_after_sec = int(res.get("retry_after_sec") or 0)
-
-    if status not in ("ready", "cooldown", "blocked", "error"):
-        return {"status": "error", "detail": f"Status tidak dikenal: {status}", "retry_after_sec": 0}
-
+def _upsert_phone_status(phone: str, status: str, detail: str, retry_after_sec: int = 0):
+    now = time.time()
+    expire_at = now + max(0, int(retry_after_sec)) if status == "cooldown" else 0.0
+    clean_detail = (detail or status).strip()
     with lock:
-        if status == "blocked":
-            BLOCKED_CACHE.add(phone)
-            COOLDOWN_CACHE.pop(phone, None)
-        elif status == "cooldown" and retry_after_sec > 0:
-            COOLDOWN_CACHE[phone] = time.time() + retry_after_sec
-        elif status == "ready":
-            BLOCKED_CACHE.discard(phone)
-            COOLDOWN_CACHE.pop(phone, None)
+        conn = _db()
+        conn.execute(
+            """
+            INSERT INTO phone_status (phone, status, detail, expire_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(phone) DO UPDATE SET
+                status=excluded.status,
+                detail=excluded.detail,
+                expire_at=excluded.expire_at,
+                updated_at=excluded.updated_at
+            """,
+            (phone, status, clean_detail, expire_at, now),
+        )
+        conn.commit()
+        conn.close()
+        QUEUE_ITEMS.pop(phone, None)
 
-    return {"status": status, "detail": detail, "retry_after_sec": retry_after_sec}
+
+def _get_phone_status(phone: str) -> dict:
+    now = time.time()
+    with lock:
+        conn = _db()
+        row = conn.execute(
+            "SELECT status, detail, expire_at FROM phone_status WHERE phone = ?",
+            (phone,),
+        ).fetchone()
+        conn.close()
+    if not row:
+        return {"status": "error", "detail": "Belum ada data dari worker", "retry_after_sec": 0}
+    status, detail, expire_at = row
+    if status == "cooldown" and expire_at > now:
+        rem = int(expire_at - now)
+        return {
+            "status": "cooldown",
+            "detail": detail or f"SMS: {format_duration(rem)}",
+            "retry_after_sec": rem,
+        }
+    if status == "cooldown" and expire_at <= now:
+        return {"status": "ready", "detail": "Cooldown selesai", "retry_after_sec": 0}
+    return {"status": status, "detail": detail, "retry_after_sec": 0}
+
+
+def _enqueue_phones(phones: list[str], job_id: str = ""):
+    now = time.time()
+    added = 0
+    with lock:
+        for raw in phones:
+            p = clean_phone(raw)
+            if not p:
+                continue
+            cur = QUEUE_ITEMS.get(p)
+            if not cur or (cur["status"] == "claimed" and now - cur["claimed_at"] > QUEUE_CLAIM_TTL):
+                QUEUE_ITEMS[p] = {"status": "pending", "claimed_at": 0.0, "job_id": job_id}
+                added += 1
+    return added
+
+
+def _claim_queue_batch(limit: int = 10) -> list[dict]:
+    now = time.time()
+    claimed = []
+    with lock:
+        for p, item in QUEUE_ITEMS.items():
+            if len(claimed) >= limit:
+                break
+            expired_claim = item["status"] == "claimed" and (now - item["claimed_at"] > QUEUE_CLAIM_TTL)
+            if item["status"] == "pending" or expired_claim:
+                item["status"] = "claimed"
+                item["claimed_at"] = now
+                claimed.append({"phone": p, "job_id": item.get("job_id", "")})
+    return claimed
 
 
 def tg_call(method: str, payload: dict, timeout: int = 15):
@@ -132,33 +235,40 @@ def run_batch_check(chat_id: int, user_id: int, phones: list[str], retry_count: 
     prog_id = (prog or {}).get("message_id")
 
     buckets = {"cooldown": [], "ready": [], "blocked": [], "error": []}
+    unseen_phones = []
+
     for i, phone in enumerate(phones, start=1):
-        res = check_number_local(phone)
+        res = _get_phone_status(phone)
+        if res["status"] == "error" and res["detail"] == "Belum ada data dari worker":
+            unseen_phones.append(phone)
         buckets[res["status"]].append((phone, res["detail"]))
         if prog_id and (i == total or i % 2 == 0):
             edit_msg(chat_id, prog_id, f"⏳ <b>Mengecek {total} nomor...</b>\n<code>{i}/{total}</code>")
 
+    job_id = hashlib.md5(f"{user_id}:{time.time()}".encode()).hexdigest()[:10]
+    if unseen_phones:
+        _enqueue_phones(unseen_phones, job_id=job_id)
+
     lines = ["📊 <b>HASIL DETEKSI</b>\n"]
     if buckets["cooldown"]:
         lines.append("⏳ <b>Nomor yang sedang cooldown</b>")
-        lines.extend(f"+{p}  {d}" for p, d in buckets["cooldown"])
+        lines.extend(f"<code>+{p}</code>  {d}" for p, d in buckets["cooldown"])
         lines.append("")
     if buckets["ready"]:
         lines.append("✅ <b>Nomor yang siap OTP</b>")
-        lines.extend(f"+{p}  ✔️ {d}" for p, d in buckets["ready"])
+        lines.extend(f"<code>+{p}</code>  ✔️ {d}" for p, d in buckets["ready"])
         lines.append("")
     if buckets["blocked"]:
         lines.append("🚫 <b>Nomor yang diblokir / limit</b>")
-        lines.extend(f"+{p}  ⛔ {d}" for p, d in buckets["blocked"])
+        lines.extend(f"<code>+{p}</code>  ⛔ {d}" for p, d in buckets["blocked"])
         lines.append("")
     if buckets["error"]:
-        lines.append("⚠️ <b>Gagal / Error</b>")
-        lines.extend(f"+{p}  ⚠️ {d}" for p, d in buckets["error"])
+        lines.append("⚠️ <b>Belum Terdata / Error</b>")
+        lines.extend(f"<code>+{p}</code>  ⚠️ {d}" for p, d in buckets["error"])
 
     failed_phones = [p for p, _ in buckets["error"]]
     kb_rows = []
     if failed_phones:
-        job_id = hashlib.md5(f"{user_id}:{time.time()}".encode()).hexdigest()[:10]
         with lock:
             JOBS[job_id] = {"user_id": user_id, "failed": failed_phones, "retry": retry_count}
         kb_rows.append([{"text": "🔄 Ulangi yang gagal", "callback_data": f"retry:{job_id}", "style": "success"}])
@@ -177,13 +287,7 @@ def handle_update(upd: dict):
 
         if data == "faq":
             answer_cb(cb_id)
-            send_msg(
-                chat_id,
-                "❓ <b>Pertanyaan Umum</b>\n\n"
-                f"• Maksimal <b>{MAX_BATCH} nomor</b> sekali cek.\n"
-                f"• Batas ulangi nomor gagal: <b>{MAX_RETRY}x</b>.\n"
-                "• Jalan 1 service (API + Bot).",
-            )
+            send_msg(chat_id, FAQ_TEXT)
             return
 
         if data.startswith("retry:"):
@@ -245,10 +349,16 @@ def poll_loop():
             time.sleep(3)
 
 
+def _check_auth(authorization: str | None):
+    if CHECK_API_KEY and authorization != f"Bearer {CHECK_API_KEY}":
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
 @app.on_event("startup")
 def on_startup():
     global _worker_started
     with lock:
+        _db().close()
         if not _worker_started:
             threading.Thread(target=poll_loop, daemon=True).start()
             _worker_started = True
@@ -256,15 +366,41 @@ def on_startup():
 
 @app.get("/")
 def health():
-    return {"status": "ok", "service": "single-service-detek"}
+    return {"status": "ok", "service": "spider-detek-jalur1"}
 
 
 @app.post("/check")
 def check_phone(req: CheckRequest, authorization: str | None = Header(default=None)):
-    if CHECK_API_KEY and authorization != f"Bearer {CHECK_API_KEY}":
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    _check_auth(authorization)
     phone = clean_phone(req.phone)
     if not phone:
         raise HTTPException(status_code=400, detail="Format nomor tidak valid")
-    res = check_number_local(phone)
+    res = _get_phone_status(phone)
     return {"phone": phone, **res}
+
+
+@app.post("/enqueue")
+def enqueue_phones(req: EnqueueRequest, authorization: str | None = Header(default=None)):
+    _check_auth(authorization)
+    added = _enqueue_phones(req.phones, job_id=req.job_id)
+    return {"ok": True, "added": added}
+
+
+@app.get("/queue")
+def claim_queue(limit: int = 10, authorization: str | None = Header(default=None)):
+    _check_auth(authorization)
+    items = _claim_queue_batch(limit=max(1, min(50, limit)))
+    return {"items": items}
+
+
+@app.post("/report")
+def report_phone(req: ReportRequest, authorization: str | None = Header(default=None)):
+    _check_auth(authorization)
+    phone = clean_phone(req.phone)
+    if not phone:
+        raise HTTPException(status_code=400, detail="Format nomor tidak valid")
+    status = req.status.strip().lower()
+    if status not in ("ready", "cooldown", "blocked", "error"):
+        raise HTTPException(status_code=400, detail="Status tidak valid")
+    _upsert_phone_status(phone, status, req.detail, req.retry_after_sec)
+    return {"ok": True, "phone": phone, "status": status}
